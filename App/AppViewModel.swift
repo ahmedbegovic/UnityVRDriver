@@ -1,0 +1,107 @@
+import SwiftUI
+import Combine
+
+@MainActor
+final class AppViewModel: ObservableObject {
+    @Published var connectionState: String = "Disconnected"
+    @Published var fps: Double = 0
+    @Published var renderLatencyMs: Double = 0
+    @Published var encodeLatencyMs: Double = 0
+    @Published var endToEndLatencyMs: Double = 0
+    @Published var bitrateKbps: Double = 0
+    @Published var frameCount: UInt64 = 0
+    @Published var isStreaming = false
+    @Published var errorMessage: String?
+
+    // Settings
+    @Published var selectedRefreshRate: Int = 90
+    @Published var selectedResolution: Resolution = .quest3
+    @Published var selectedCodec: String = "H.264"
+    @Published var preferUSB: Bool = true
+
+    private var session: VRSession?
+    private var statsTimer: Timer?
+
+    enum Resolution: String, CaseIterable {
+        case quest2 = "Quest 2 (1832x1920)"
+        case quest3 = "Quest 3 (2064x2208)"
+        case custom = "Custom"
+
+        var eyeWidth: Int {
+            switch self {
+            case .quest2: return 1832
+            case .quest3: return 2064
+            case .custom: return 2064
+            }
+        }
+
+        var eyeHeight: Int {
+            switch self {
+            case .quest2: return 1920
+            case .quest3: return 2208
+            case .custom: return 2208
+            }
+        }
+    }
+
+    func startSession() {
+        Task {
+            do {
+                let config = SessionConfiguration(
+                    eyeWidth: selectedResolution.eyeWidth,
+                    eyeHeight: selectedResolution.eyeHeight,
+                    refreshRate: selectedRefreshRate,
+                    bitrateKbps: 150_000,
+                    codec: selectedCodec == "HEVC" ? .hevc : .h264,
+                    preferUSB: preferUSB
+                )
+
+                let vrSession = try VRSession(configuration: config)
+                self.session = vrSession
+
+                connectionState = "Connecting..."
+                isStreaming = true
+                errorMessage = nil
+
+                startStatsUpdater()
+
+                try await vrSession.start()
+                connectionState = "Streaming"
+            } catch {
+                connectionState = "Error"
+                errorMessage = error.localizedDescription
+                isStreaming = false
+            }
+        }
+    }
+
+    func stopSession() {
+        Task {
+            await session?.stop()
+            session = nil
+            connectionState = "Disconnected"
+            isStreaming = false
+            statsTimer?.invalidate()
+            statsTimer = nil
+            fps = 0
+            renderLatencyMs = 0
+            encodeLatencyMs = 0
+            endToEndLatencyMs = 0
+        }
+    }
+
+    private func startStatsUpdater() {
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let session = self.session else { return }
+                let stats = session.statistics
+                self.fps = stats.fps
+                self.renderLatencyMs = stats.renderLatencyMs
+                self.encodeLatencyMs = stats.encodeLatencyMs
+                self.endToEndLatencyMs = stats.endToEndLatencyMs
+                self.bitrateKbps = stats.bitrateKbps
+                self.frameCount = stats.frameIndex
+            }
+        }
+    }
+}
