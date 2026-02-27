@@ -84,6 +84,11 @@ public final class FrameCapture: @unchecked Sendable {
         pixelBuffers[index]
     }
 
+    /// Get the MTLTexture at the given index (for timewarp compute shader access).
+    public func texture(at index: Int) -> MTLTexture {
+        textures[index]
+    }
+
     /// Number of buffers currently in-flight (being rendered by GPU).
     public var inFlightCount: Int {
         lock.withLock { inFlightFlags.filter { $0 }.count }

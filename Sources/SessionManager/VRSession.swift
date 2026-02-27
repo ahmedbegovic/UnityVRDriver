@@ -8,11 +8,15 @@ import TrackingSystem
 import AudioPipeline
 
 /// The main entry point for VR streaming. Orchestrates all subsystems:
-/// transport, tracking, rendering, encoding, and audio.
+/// transport, tracking, rendering, encoding, audio, and latency optimization.
 ///
 /// Supports two protocol modes:
 /// - ALVR (default): Compatible with ALVR Quest client APK. Uses TCP control + UDP stream.
 /// - Legacy QLNK: Custom protocol via raw USB transport (development/testing).
+///
+/// Phase 3: Dynamic pipeline latency feedback → PosePredictor, adaptive bitrate,
+///           GPU completion callbacks for latency measurement.
+/// Phase 5: Audio pipeline integration (capture + Opus + playback).
 public final class VRSession: @unchecked Sendable {
     private let logger = Logger(subsystem: "com.unitydriver", category: "session")
 
@@ -27,6 +31,11 @@ public final class VRSession: @unchecked Sendable {
     private let errorRecovery: ErrorRecovery
     private let bitrateController: BitrateController
 
+    // Audio subsystem (Phase 5)
+    private let audioCapture: AudioCapture
+    private let audioCodec: AudioCodec
+    private let audioPlayback: AudioPlayback
+
     // ALVR transport
     private var connectionManager: ALVRConnectionManager?
 
@@ -37,8 +46,19 @@ public final class VRSession: @unchecked Sendable {
     private var frameIndex: UInt64 = 0
     private var isStreaming = false
 
-    // Pipeline latency estimate (updated dynamically)
+    // Pipeline latency estimate (updated dynamically from LatencyTracker)
     private var estimatedPipelineLatencyNanos: UInt64 = 15_000_000 // 15ms initial
+
+    // Bitrate update interval tracking
+    private var lastBitrateUpdateFrame: UInt64 = 0
+    private let bitrateUpdateIntervalFrames: UInt64 = 90 // ~1 second at 90Hz
+
+    // Cached timebase info
+    private let timebaseInfo: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
 
     public private(set) var state: ConnectionState = .disconnected
 
@@ -51,7 +71,11 @@ public final class VRSession: @unchecked Sendable {
             encodeLatencyMs: latency.encodeMs,
             endToEndLatencyMs: latency.endToEndMs,
             bitrateKbps: Double(bitrateController.bitrate) / 1000.0,
-            frameIndex: frameIndex
+            frameIndex: frameIndex,
+            connectionHealthScore: errorRecovery.healthScore,
+            qualityLevel: errorRecovery.currentQualityLevel,
+            consecutiveErrors: errorRecovery.errorCount,
+            audioEnabled: isStreaming
         )
     }
 
@@ -72,6 +96,11 @@ public final class VRSession: @unchecked Sendable {
         self.legacyPacketizer = FramePacketizer(
             maxPayloadSize: configuration.preferUSB ? 16 * 1024 : 1200
         )
+
+        // Audio subsystem
+        self.audioCapture = AudioCapture()
+        self.audioCodec = AudioCodec()
+        self.audioPlayback = AudioPlayback()
     }
 
     // MARK: - ALVR Session Lifecycle
@@ -137,10 +166,20 @@ public final class VRSession: @unchecked Sendable {
                         eyeHeight: self.configuration.eyeHeight
                     )
 
+                    // Wire GPU completion callback for latency tracking (Phase 3)
+                    self.renderer.onGPUComplete = { [weak self] frameIdx, gpuNanos in
+                        guard let self else { return }
+                        self.latencyTracker.recordGPUTime(frameIndex: frameIdx, gpuNanos: gpuNanos)
+                        self.renderer.frameCapture.markAvailable(index: Int(frameIdx % 3))
+                    }
+
                     // Wire encoder output to ALVR packetizer
                     self.videoEncoder.onEncodedFrame = { [weak self] sampleBuffer, presentationTime in
                         self?.handleALVREncodedFrame(sampleBuffer, presentationTime: presentationTime)
                     }
+
+                    // Start audio pipeline (Phase 5)
+                    self.startAudioPipeline(manager: manager)
 
                     // Wait a moment for the TCP handshake to complete, then send stream config
                     try await Task.sleep(nanoseconds: 1_000_000_000)
@@ -191,6 +230,13 @@ public final class VRSession: @unchecked Sendable {
             eyeHeight: configuration.eyeHeight
         )
 
+        // Wire GPU completion callback for latency tracking (Phase 3)
+        renderer.onGPUComplete = { [weak self] frameIdx, gpuNanos in
+            guard let self else { return }
+            self.latencyTracker.recordGPUTime(frameIndex: frameIdx, gpuNanos: gpuNanos)
+            self.renderer.frameCapture.markAvailable(index: Int(frameIdx % 3))
+        }
+
         videoEncoder.onEncodedFrame = { [weak self] sampleBuffer, presentationTime in
             self?.handleLegacyEncodedFrame(sampleBuffer, presentationTime: presentationTime)
         }
@@ -207,6 +253,10 @@ public final class VRSession: @unchecked Sendable {
     public func stop() async {
         isStreaming = false
         state = .disconnected
+
+        // Stop audio
+        audioCapture.stopCapture()
+        audioPlayback.stop()
 
         if let manager = connectionManager {
             await manager.stop()
@@ -229,17 +279,24 @@ public final class VRSession: @unchecked Sendable {
 
             latencyTracker.recordRenderStart(frameIndex: currentFrame)
 
+            // Phase 3: Update pipeline latency estimate from LatencyTracker
+            estimatedPipelineLatencyNanos = latencyTracker.estimatedPipelineLatencyNanos
+
+            // Phase 3: Feed dynamic latency into PosePredictor
+            let pipelineSeconds = Float(estimatedPipelineLatencyNanos) / 1_000_000_000.0
+            trackingManager.posePredictor.updateMaxPrediction(seconds: pipelineSeconds)
+
             // Predict pose for when this frame will be displayed
             let displayTime = frameStart + estimatedPipelineLatencyNanos
             let pose = trackingManager.predictedPose(displayTime: displayTime)
 
             // Render stereo frame
             do {
-                let textureIndex = try renderer.renderStereoFrame(pose: pose)
+                let frameResult = try renderer.renderStereoFrame(pose: pose, frameIndex: currentFrame)
                 latencyTracker.recordRenderEnd(frameIndex: currentFrame)
 
                 // Get the zero-copy pixel buffer and encode
-                let pixelBuffer = renderer.frameCapture.pixelBuffer(at: textureIndex)
+                let pixelBuffer = renderer.frameCapture.pixelBuffer(at: frameResult.textureIndex)
                 let pts = CMTime(value: Int64(currentFrame), timescale: CMTimeScale(configuration.refreshRate))
                 videoEncoder.encode(
                     pixelBuffer: pixelBuffer,
@@ -250,6 +307,13 @@ public final class VRSession: @unchecked Sendable {
                 logger.warning("Frame \(currentFrame) render failed: \(error.localizedDescription)")
             }
 
+            // Phase 3: Periodic adaptive bitrate update
+            if currentFrame - lastBitrateUpdateFrame >= bitrateUpdateIntervalFrames {
+                lastBitrateUpdateFrame = currentFrame
+                let newBitrate = bitrateController.update()
+                videoEncoder.updateBitrate(newBitrate)
+            }
+
             // Frame pacing: sleep until next frame time
             let elapsed = mach_absolute_time() - frameStart
             let elapsedNanos = machToNanos(elapsed)
@@ -257,6 +321,53 @@ public final class VRSession: @unchecked Sendable {
                 let sleepNanos = frameIntervalNanos - elapsedNanos
                 try? await Task.sleep(nanoseconds: sleepNanos)
             }
+        }
+    }
+
+    // MARK: - Audio Pipeline (Phase 5)
+
+    private func startAudioPipeline(manager: ALVRConnectionManager) {
+        // Setup Opus codec
+        do {
+            try audioCodec.setupEncoder()
+            try audioCodec.setupDecoder()
+        } catch {
+            logger.warning("Audio codec setup failed: \(error.localizedDescription)")
+            return
+        }
+
+        // Start system audio capture → Opus encode → send to Quest
+        audioCapture.onAudioFrame = { [weak self] pcmData in
+            guard let self else { return }
+            if let opusData = self.audioCodec.encode(pcmData: pcmData) {
+                // Send encoded audio to Quest via stream socket
+                var writer = BincodeWriter(capacity: 2 + opusData.count)
+                writer.writeU16(ALVRStreamID.audio.rawValue)
+                writer.writeRaw(opusData)
+                manager.sendStreamData(writer.data)
+            }
+        }
+
+        Task {
+            do {
+                try await audioCapture.startCapture()
+            } catch {
+                logger.warning("Audio capture failed to start: \(error.localizedDescription)")
+            }
+        }
+
+        // Start mic playback (Quest mic → Mac speakers)
+        do {
+            try audioPlayback.start()
+        } catch {
+            logger.warning("Audio playback failed to start: \(error.localizedDescription)")
+        }
+    }
+
+    /// Handle incoming audio data from Quest (microphone).
+    func handleALVRAudio(_ data: Data) {
+        if let pcmData = audioCodec.decode(opusData: data) {
+            audioPlayback.schedulePCMBuffer(pcmData)
         }
     }
 
@@ -284,6 +395,7 @@ public final class VRSession: @unchecked Sendable {
         }
 
         latencyTracker.recordSendTime(frameIndex: currentFrame)
+        bitrateController.reportFrameDelivered(rtt: Double(estimatedPipelineLatencyNanos) / 1_000_000_000.0)
         errorRecovery.reportSuccess()
     }
 
@@ -341,6 +453,9 @@ public final class VRSession: @unchecked Sendable {
                         }
                     case .reconnect:
                         logger.warning("Reconnection needed")
+                    case .reconnectWithBackoff(let delay):
+                        logger.warning("Reconnection with backoff: \(delay)s")
+                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     case .abort:
                         logger.error("Too many errors, stopping session")
                         await stop()
@@ -349,6 +464,7 @@ public final class VRSession: @unchecked Sendable {
                 }
             }
             latencyTracker.recordSendTime(frameIndex: currentFrame)
+            bitrateController.reportFrameDelivered(rtt: Double(estimatedPipelineLatencyNanos) / 1_000_000_000.0)
             errorRecovery.reportSuccess()
         }
     }
@@ -384,9 +500,7 @@ public final class VRSession: @unchecked Sendable {
     // MARK: - Helpers
 
     private func machToNanos(_ ticks: UInt64) -> UInt64 {
-        var info = mach_timebase_info_data_t()
-        mach_timebase_info(&info)
-        return ticks * UInt64(info.numer) / UInt64(info.denom)
+        ticks * UInt64(timebaseInfo.numer) / UInt64(timebaseInfo.denom)
     }
 }
 
@@ -400,8 +514,18 @@ public struct SessionStatistics: Sendable {
     public let bitrateKbps: Double
     public let frameIndex: UInt64
 
+    // Error recovery stats
+    public let connectionHealthScore: Double
+    public let qualityLevel: ErrorRecovery.QualityLevel
+    public let consecutiveErrors: Int
+
+    // Audio stats
+    public let audioEnabled: Bool
+
     public static let zero = SessionStatistics(
         fps: 0, renderLatencyMs: 0, encodeLatencyMs: 0,
-        endToEndLatencyMs: 0, bitrateKbps: 0, frameIndex: 0
+        endToEndLatencyMs: 0, bitrateKbps: 0, frameIndex: 0,
+        connectionHealthScore: 1.0, qualityLevel: .full,
+        consecutiveErrors: 0, audioEnabled: false
     )
 }

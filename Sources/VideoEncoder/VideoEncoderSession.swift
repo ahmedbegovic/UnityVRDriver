@@ -135,6 +135,15 @@ public final class VideoEncoderSession: @unchecked Sendable {
         forceNextIDR = true
     }
 
+    /// Dynamically update the target bitrate at runtime (Phase 3: adaptive bitrate).
+    /// Called periodically by VRSession based on BitrateController decisions.
+    public func updateBitrate(_ newBitrate: Int) {
+        guard let session else { return }
+        setProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: newBitrate as CFNumber)
+        let dataRateLimit: [Int] = [newBitrate * 2 / 8, 1]
+        setProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimit as CFArray)
+    }
+
     /// Flush any pending frames.
     public func flush() async {
         guard let session else { return }

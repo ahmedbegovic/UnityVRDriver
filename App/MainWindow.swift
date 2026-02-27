@@ -23,6 +23,8 @@ struct MainWindow: View {
                     // Statistics
                     if viewModel.isStreaming {
                         statisticsSection
+                        connectionHealthSection
+                        audioStatusSection
                     }
 
                     // Error display
@@ -112,6 +114,9 @@ struct MainWindow: View {
 
                 // Transport preference
                 Toggle("Prefer USB over Wi-Fi", isOn: $viewModel.preferUSB)
+
+                // Audio
+                Toggle("Enable Audio Streaming", isOn: $viewModel.audioEnabled)
             }
             .padding(.vertical, 4)
         }
@@ -125,6 +130,65 @@ struct MainWindow: View {
                 statRow("Encode", value: String(format: "%.1f", viewModel.encodeLatencyMs), unit: "ms")
                 statRow("End-to-End", value: String(format: "%.1f", viewModel.endToEndLatencyMs), unit: "ms")
                 statRow("Bitrate", value: String(format: "%.0f", viewModel.bitrateKbps / 1000), unit: "Mbps")
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var connectionHealthSection: some View {
+        GroupBox("Connection Health") {
+            VStack(spacing: 8) {
+                // Health score bar
+                HStack {
+                    Text("Health")
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    healthBar
+                    Text(String(format: "%.0f%%", viewModel.connectionHealthScore * 100))
+                        .monospacedDigit()
+                        .bold()
+                        .foregroundColor(healthColor)
+                }
+
+                // Quality level
+                HStack {
+                    Text("Quality")
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    qualityBadge
+                }
+
+                // Error count
+                if viewModel.consecutiveErrors > 0 {
+                    HStack {
+                        Label("Errors", systemImage: "exclamationmark.triangle")
+                            .foregroundColor(.orange)
+                        Spacer()
+                        Text("\(viewModel.consecutiveErrors)")
+                            .monospacedDigit()
+                            .bold()
+                            .foregroundColor(.orange)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var audioStatusSection: some View {
+        GroupBox("Audio") {
+            HStack {
+                Label(
+                    viewModel.audioActive ? "Streaming" : "Disabled",
+                    systemImage: viewModel.audioActive ? "speaker.wave.2.fill" : "speaker.slash.fill"
+                )
+                .foregroundColor(viewModel.audioActive ? .green : .secondary)
+                Spacer()
+                if viewModel.audioActive {
+                    Text("Opus 48kHz")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
             .padding(.vertical, 4)
         }
@@ -169,6 +233,45 @@ struct MainWindow: View {
         case "Streaming": return .green
         case "Connecting...": return .orange
         case "Error": return .red
+        default: return .gray
+        }
+    }
+
+    private var healthColor: Color {
+        let score = viewModel.connectionHealthScore
+        if score > 0.95 { return .green }
+        if score > 0.85 { return .yellow }
+        return .red
+    }
+
+    private var healthBar: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(Color.gray.opacity(0.2))
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(healthColor)
+                    .frame(width: geo.size.width * viewModel.connectionHealthScore)
+            }
+        }
+        .frame(width: 80, height: 8)
+    }
+
+    private var qualityBadge: some View {
+        Text(viewModel.qualityLevelLabel)
+            .font(.caption.bold())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(qualityBadgeColor.opacity(0.15))
+            .foregroundColor(qualityBadgeColor)
+            .clipShape(Capsule())
+    }
+
+    private var qualityBadgeColor: Color {
+        switch viewModel.qualityLevelLabel {
+        case "Full": return .green
+        case "Reduced": return .yellow
+        case "Minimal": return .red
         default: return .gray
         }
     }

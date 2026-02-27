@@ -13,11 +13,20 @@ final class AppViewModel: ObservableObject {
     @Published var isStreaming = false
     @Published var errorMessage: String?
 
+    // Error recovery stats
+    @Published var connectionHealthScore: Double = 1.0
+    @Published var qualityLevelLabel: String = "Full"
+    @Published var consecutiveErrors: Int = 0
+
+    // Audio stats
+    @Published var audioActive: Bool = false
+
     // Settings
     @Published var selectedRefreshRate: Int = 90
     @Published var selectedResolution: Resolution = .quest3
     @Published var selectedCodec: String = "H.264"
     @Published var preferUSB: Bool = true
+    @Published var audioEnabled: Bool = true
 
     private var session: VRSession?
     private var statsTimer: Timer?
@@ -87,6 +96,10 @@ final class AppViewModel: ObservableObject {
             renderLatencyMs = 0
             encodeLatencyMs = 0
             endToEndLatencyMs = 0
+            connectionHealthScore = 1.0
+            qualityLevelLabel = "Full"
+            consecutiveErrors = 0
+            audioActive = false
         }
     }
 
@@ -101,6 +114,15 @@ final class AppViewModel: ObservableObject {
                 self.endToEndLatencyMs = stats.endToEndLatencyMs
                 self.bitrateKbps = stats.bitrateKbps
                 self.frameCount = stats.frameIndex
+                self.connectionHealthScore = stats.connectionHealthScore
+                self.consecutiveErrors = stats.consecutiveErrors
+                self.audioActive = stats.audioEnabled && self.audioEnabled
+
+                switch stats.qualityLevel {
+                case .full: self.qualityLevelLabel = "Full"
+                case .reduced: self.qualityLevelLabel = "Reduced"
+                case .minimal: self.qualityLevelLabel = "Minimal"
+                }
             }
         }
     }

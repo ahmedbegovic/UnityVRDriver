@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "TrackingSystem", targets: ["TrackingSystem"]),
         .library(name: "AudioPipeline", targets: ["AudioPipeline"]),
         .library(name: "SessionManager", targets: ["SessionManager"]),
+        .library(name: "OpenXRRuntime", type: .dynamic, targets: ["OpenXRRuntime"]),
     ],
     targets: [
         .target(
@@ -56,12 +57,24 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("AudioToolbox"),
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("CoreMedia"),
             ]
         ),
         .target(name: "SessionManager", dependencies: [
             "QuestTransport", "VideoEncoder", "MetalRenderer",
             "TrackingSystem", "AudioPipeline",
         ]),
+        .target(
+            name: "OpenXRRuntime",
+            dependencies: [
+                "TrackingSystem", "MetalRenderer", "SessionManager",
+            ],
+            exclude: ["openxr_runtime.json"],
+            linkerSettings: [
+                .linkedFramework("Metal"),
+            ]
+        ),
         .testTarget(name: "VideoEncoderTests", dependencies: ["VideoEncoder"]),
         .testTarget(name: "TransportTests", dependencies: ["QuestTransport"]),
         .testTarget(name: "TrackingTests", dependencies: ["TrackingSystem"]),

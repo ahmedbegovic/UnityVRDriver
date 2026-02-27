@@ -1,7 +1,11 @@
 {
     "file_format_version": "1.0.0",
     "runtime": {
+        "name": "UnityDriver OpenXR Runtime",
         "library_path": "/Library/Frameworks/UnityDriver.framework/libunitydriver_openxr.dylib",
-        "name": "UnityDriver OpenXR Runtime"
+        "api_version": "1.0.0",
+        "functions": {
+            "xrNegotiateLoaderRuntimeInterface": "xrNegotiateLoaderRuntimeInterface"
+        }
     }
 }

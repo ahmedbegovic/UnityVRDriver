@@ -5,7 +5,8 @@ import os
 /// from the Quest and provides predicted poses for the renderer.
 public final class TrackingManager: @unchecked Sendable {
     private let logger = Logger(subsystem: "com.unitydriver", category: "tracking")
-    private let posePredictor = PosePredictor()
+    /// Exposed for VRSession to update prediction horizon dynamically (Phase 3).
+    public let posePredictor = PosePredictor()
     private let timeSynchronizer = TimeSynchronizer()
 
     private var latestHeadPose: HeadPose = .identity
