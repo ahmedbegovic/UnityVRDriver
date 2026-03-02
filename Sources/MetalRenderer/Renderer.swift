@@ -57,6 +57,9 @@ public final class Renderer: @unchecked Sendable {
     /// Provides the frame index and GPU execution time in nanoseconds.
     public var onGPUComplete: ((UInt64, UInt64) -> Void)?
 
+    /// The most recently submitted command buffer, for synchronization before encoding.
+    private var lastCommandBuffer: MTLCommandBuffer?
+
     public init() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw RendererError.noMetalDevice
@@ -174,6 +177,9 @@ public final class Renderer: @unchecked Sendable {
 
         commandBuffer.commit()
 
+        // Store for GPU synchronization before encoding
+        lastCommandBuffer = commandBuffer
+
         return FrameResult(
             textureIndex: index,
             renderPoseTimestamp: pose.timestamp,
@@ -223,9 +229,11 @@ public final class Renderer: @unchecked Sendable {
         commandBuffer.commit()
     }
 
-    /// Wait for all submitted GPU work to complete.
-    public func waitForGPU() {
-        commandQueue.insertDebugCaptureBoundary()
+    /// Block until the most recently submitted render command buffer completes.
+    /// Must be called before reading the pixel buffer for encoding.
+    public func waitForLastRender() {
+        lastCommandBuffer?.waitUntilCompleted()
+        lastCommandBuffer = nil
     }
 
     // MARK: - Private

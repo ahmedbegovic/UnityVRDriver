@@ -393,6 +393,9 @@ public final class VRSession: @unchecked Sendable {
                 let frameResult = try renderer.renderStereoFrame(pose: pose, frameIndex: currentFrame)
                 latencyTracker.recordRenderEnd(frameIndex: currentFrame)
 
+                // Wait for GPU to finish writing to the IOSurface before encoding
+                renderer.waitForLastRender()
+
                 // Get the zero-copy pixel buffer and encode
                 let pixelBuffer = renderer.frameCapture.pixelBuffer(at: frameResult.textureIndex)
                 let pts = CMTime(value: Int64(currentFrame), timescale: CMTimeScale(configuration.refreshRate))

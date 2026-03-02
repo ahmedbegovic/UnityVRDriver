@@ -209,6 +209,20 @@ void OpenXRSession::destroy_egl() {
 }
 
 bool OpenXRSession::create_session() {
+    // Must call xrGetOpenGLESGraphicsRequirementsKHR before xrCreateSession
+    PFN_xrGetOpenGLESGraphicsRequirementsKHR xrGetOpenGLESGraphicsRequirementsKHR = nullptr;
+    xrGetInstanceProcAddr(instance_, "xrGetOpenGLESGraphicsRequirementsKHR",
+                          (PFN_xrVoidFunction*)&xrGetOpenGLESGraphicsRequirementsKHR);
+    if (xrGetOpenGLESGraphicsRequirementsKHR) {
+        XrGraphicsRequirementsOpenGLESKHR gfxReqs = {XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
+        XR_CHECK(xrGetOpenGLESGraphicsRequirementsKHR(instance_, system_id_, &gfxReqs));
+        LOGI("OpenXR: graphics requirements - min GLES %d.%d, max %d.%d",
+             XR_VERSION_MAJOR(gfxReqs.minApiVersionSupported),
+             XR_VERSION_MINOR(gfxReqs.minApiVersionSupported),
+             XR_VERSION_MAJOR(gfxReqs.maxApiVersionSupported),
+             XR_VERSION_MINOR(gfxReqs.maxApiVersionSupported));
+    }
+
     XrGraphicsBindingOpenGLESAndroidKHR gfxBinding = {
         XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR
     };

@@ -50,9 +50,7 @@ public final class VideoEncoderSession: @unchecked Sendable {
         let codecName = config.codec == .h264 ? "H.264" : "HEVC"
         logger.info("Creating encoder: \(encodeWidth)x\(encodeHeight), codec=\(codecName)")
 
-        let encoderSpec: [CFString: Any] = [
-            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
-        ]
+        let encoderSpec: [CFString: Any] = [:]
 
         let pixelBufferAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
@@ -89,10 +87,9 @@ public final class VideoEncoderSession: @unchecked Sendable {
         self.callbackCount = 0
         self.forceNextIDR = true
 
-        // Ultra-low-latency configuration
+        // Low-latency VR streaming configuration
         setProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         setProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        setProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
         setProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 300 as CFNumber)
         setProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: Double(config.frameRate) as CFNumber)
         setProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: config.bitrate as CFNumber)
@@ -106,10 +103,6 @@ public final class VideoEncoderSession: @unchecked Sendable {
         case (.hevc, _): profileLevel = kVTProfileLevel_HEVC_Main_AutoLevel
         }
         setProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profileLevel)
-
-        // Data rate limits for burst control
-        let dataRateLimit: [Int] = [config.bitrate * 2 / 8, 1]
-        setProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimit as CFArray)
 
         VTCompressionSessionPrepareToEncodeFrames(session)
         logger.info("Encoder configured: \(self.config.width)x\(self.config.height) @ \(self.config.frameRate)fps, \(self.config.bitrate / 1_000_000)Mbps")
@@ -126,16 +119,13 @@ public final class VideoEncoderSession: @unchecked Sendable {
         let encoder = Unmanaged<VideoEncoderSession>.fromOpaque(refCon).takeUnretainedValue()
 
         encoder.callbackCount += 1
-        if encoder.callbackCount <= 5 {
-            encoder.logger.info("Encode callback #\(encoder.callbackCount): status=\(status), hasSampleBuffer=\(sampleBuffer != nil)")
-        }
 
         guard status == noErr else {
             encoder.logger.warning("Encode callback error: \(status)")
             return
         }
         guard let sampleBuffer else {
-            encoder.logger.warning("Encode callback: nil sampleBuffer")
+            // Frame dropped by rate control (status=noErr but nil buffer)
             return
         }
 
@@ -162,16 +152,6 @@ public final class VideoEncoderSession: @unchecked Sendable {
         let propsDict: CFDictionary? = frameProperties.isEmpty ? nil : frameProperties as CFDictionary
 
         encodeCallCount += 1
-        let frameNum = encodeCallCount
-        let isIDR = !frameProperties.isEmpty
-
-        // Log first few encode attempts for debugging
-        if frameNum <= 5 {
-            let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
-            let pbHeight = CVPixelBufferGetHeight(pixelBuffer)
-            let hasIOSurface = CVPixelBufferGetIOSurface(pixelBuffer) != nil
-            logger.info("Encode #\(frameNum): \(pbWidth)x\(pbHeight), IOSurface=\(hasIOSurface), IDR=\(isIDR), pts=\(presentationTime.value)")
-        }
 
         let status = VTCompressionSessionEncodeFrame(
             session,
@@ -184,9 +164,7 @@ public final class VideoEncoderSession: @unchecked Sendable {
         )
 
         if status != noErr {
-            logger.warning("VTCompressionSessionEncodeFrame failed: \(status) (frame #\(frameNum))")
-        } else if frameNum <= 3 {
-            logger.info("VTCompressionSessionEncodeFrame accepted frame #\(frameNum)")
+            logger.warning("VTCompressionSessionEncodeFrame failed: \(status) (frame #\(self.encodeCallCount))")
         }
     }
 
@@ -199,8 +177,6 @@ public final class VideoEncoderSession: @unchecked Sendable {
     public func updateBitrate(_ newBitrate: Int) {
         guard let session else { return }
         setProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: newBitrate as CFNumber)
-        let dataRateLimit: [Int] = [newBitrate * 2 / 8, 1]
-        setProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimit as CFArray)
     }
 
     /// Flush any pending frames.
