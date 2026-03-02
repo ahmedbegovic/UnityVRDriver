@@ -17,6 +17,16 @@ public final class TransportManager: @unchecked Sendable {
 
     public init() {}
 
+    /// Start a TCP server and wait for a Quest to connect via ADB port forwarding.
+    /// Usage: run `adb forward tcp:9944 tcp:9944` then launch the Quest companion app.
+    public func listenForConnection(port: UInt16 = 9944) async throws {
+        logger.info("Starting TCP server on port \(port), waiting for Quest connection...")
+        let tcp = TCPServerTransport(port: port)
+        try await tcp.connect()
+        activeTransport = tcp
+        logger.info("Quest connected via TCP (ADB forwarding)")
+    }
+
     /// Discover and connect to a Quest device. Tries USB first, then Wi-Fi.
     public func discover() async throws {
         logger.info("Starting Quest device discovery...")
@@ -76,9 +86,12 @@ public final class TransportManager: @unchecked Sendable {
             if header.type == .configAck {
                 let payloadStart = QuestPacketHeader.size
                 let payload = data.subdata(in: payloadStart..<data.count)
+                // Accept empty ack (Quest companion app sends header-only ack)
                 if let ack = ConfigPacket.deserialize(from: payload) {
                     return ack
                 }
+                // Empty payload = Quest accepted our config as-is
+                return config
             }
         }
 

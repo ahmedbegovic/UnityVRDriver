@@ -220,6 +220,19 @@ struct MainWindow: View {
                     viewModel.startSession()
                 }
                 .buttonStyle(.borderedProminent)
+
+                Button("Quest Companion") {
+                    viewModel.startTCPServer()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .help("Start TCP server for Quest companion app (run 'adb forward tcp:9944 tcp:9944' first)")
+
+                Button("Loopback Test") {
+                    viewModel.startLoopbackTest()
+                }
+                .buttonStyle(.bordered)
+                .help("Test render + encode pipeline without a Quest connected")
             }
             Spacer()
         }
@@ -231,7 +244,8 @@ struct MainWindow: View {
     private var statusColor: Color {
         switch viewModel.connectionState {
         case "Streaming": return .green
-        case "Connecting...": return .orange
+        case "Connecting...", "Waiting for Quest...": return .orange
+        case "Loopback Test": return .blue
         case "Error": return .red
         default: return .gray
         }

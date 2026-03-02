@@ -75,6 +75,12 @@ let package = Package(
                 .linkedFramework("Metal"),
             ]
         ),
+        .executableTarget(
+            name: "UnityDriverApp",
+            dependencies: ["SessionManager"],
+            path: "App",
+            exclude: ["Info.plist", "UnityDriver.entitlements"]
+        ),
         .testTarget(name: "VideoEncoderTests", dependencies: ["VideoEncoder"]),
         .testTarget(name: "TransportTests", dependencies: ["QuestTransport"]),
         .testTarget(name: "TrackingTests", dependencies: ["TrackingSystem"]),
