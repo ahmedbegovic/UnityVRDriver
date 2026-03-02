@@ -2,6 +2,5 @@
 <resources>
     <style name="Theme.QuestCompanion" parent="Theme.AppCompat.NoActionBar">
         <item name="android:windowFullscreen">true</item>
-        <item name="android:windowKeepScreenOn">true</item>
     </style>
 </resources>
