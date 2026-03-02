@@ -213,7 +213,9 @@ class MainActivity : AppCompatActivity(),
 
         val decoded = decoder?.decodedFrames ?: 0
         val dropped = decoder?.droppedFrames ?: 0
-        latencyText.text = "Decoded: $decoded | Dropped: $dropped"
+        val videoPkts = client?.videoPacketsReceived ?: 0
+        val otherPkts = client?.otherPacketsReceived ?: 0
+        latencyText.text = "Decoded: $decoded | Dropped: $dropped | VidPkts: $videoPkts | Other: $otherPkts"
     }
 
     private fun updateStatus(status: String) {

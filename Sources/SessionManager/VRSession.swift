@@ -44,6 +44,9 @@ public final class VRSession: @unchecked Sendable {
     private let legacyPacketizer: FramePacketizer
 
     private var frameIndex: UInt64 = 0
+    private var framesSent: UInt64 = 0
+    private var framesEncoded: UInt64 = 0
+    private var renderErrors: UInt64 = 0
     private var isStreaming = false
 
     // Pipeline latency estimate (updated dynamically from LatencyTracker)
@@ -62,6 +65,18 @@ public final class VRSession: @unchecked Sendable {
 
     public private(set) var state: ConnectionState = .disconnected
 
+    /// Human-readable connection state for UI display.
+    public var stateDescription: String {
+        switch state {
+        case .disconnected: return "Disconnected"
+        case .discovering: return "Waiting for Quest..."
+        case .connecting: return "Connecting..."
+        case .configuring: return "Configuring..."
+        case .streaming: return "Streaming"
+        case .error(let msg): return "Error: \(msg)"
+        }
+    }
+
     /// Published statistics for UI display.
     public var statistics: SessionStatistics {
         let latency = latencyTracker.averageLatencies
@@ -72,6 +87,9 @@ public final class VRSession: @unchecked Sendable {
             endToEndLatencyMs: latency.endToEndMs,
             bitrateKbps: Double(bitrateController.bitrate) / 1000.0,
             frameIndex: frameIndex,
+            framesSent: framesSent,
+            framesEncoded: framesEncoded,
+            renderErrors: renderErrors,
             connectionHealthScore: errorRecovery.healthScore,
             qualityLevel: errorRecovery.currentQualityLevel,
             consecutiveErrors: errorRecovery.errorCount,
@@ -384,7 +402,10 @@ public final class VRSession: @unchecked Sendable {
                     poseTimestamp: pose.timestamp
                 )
             } catch {
-                logger.warning("Frame \(currentFrame) render failed: \(error.localizedDescription)")
+                renderErrors += 1
+                if renderErrors <= 5 || renderErrors % 100 == 0 {
+                    logger.warning("Frame \(currentFrame) render failed (\(self.renderErrors) total): \(error.localizedDescription)")
+                }
             }
 
             // Phase 3: Periodic adaptive bitrate update
@@ -505,7 +526,12 @@ public final class VRSession: @unchecked Sendable {
 
     private func handleLegacyEncodedFrame(_ sampleBuffer: CMSampleBuffer, presentationTime: CMTime) {
         let currentFrame = UInt64(presentationTime.value)
+        framesEncoded += 1
         latencyTracker.recordEncodeEnd(frameIndex: currentFrame)
+
+        if framesEncoded == 1 {
+            logger.info("First encoded frame! frameIndex=\(currentFrame)")
+        }
 
         let packets = legacyPacketizer.packetize(
             sampleBuffer: sampleBuffer,
@@ -513,6 +539,10 @@ public final class VRSession: @unchecked Sendable {
             poseTimestamp: trackingManager.currentHeadPose.timestamp,
             sequenceBase: UInt32(currentFrame * 100)
         )
+
+        if packets.isEmpty {
+            logger.warning("Frame \(currentFrame): packetizer returned 0 packets")
+        }
 
         Task {
             for packet in packets {
@@ -543,6 +573,7 @@ public final class VRSession: @unchecked Sendable {
                     }
                 }
             }
+            self.framesSent += 1
             latencyTracker.recordSendTime(frameIndex: currentFrame)
             bitrateController.reportFrameDelivered(rtt: Double(estimatedPipelineLatencyNanos) / 1_000_000_000.0)
             errorRecovery.reportSuccess()
@@ -594,6 +625,11 @@ public struct SessionStatistics: Sendable {
     public let bitrateKbps: Double
     public let frameIndex: UInt64
 
+    // Pipeline diagnostics
+    public let framesSent: UInt64
+    public let framesEncoded: UInt64
+    public let renderErrors: UInt64
+
     // Error recovery stats
     public let connectionHealthScore: Double
     public let qualityLevel: ErrorRecovery.QualityLevel
@@ -605,6 +641,7 @@ public struct SessionStatistics: Sendable {
     public static let zero = SessionStatistics(
         fps: 0, renderLatencyMs: 0, encodeLatencyMs: 0,
         endToEndLatencyMs: 0, bitrateKbps: 0, frameIndex: 0,
+        framesSent: 0, framesEncoded: 0, renderErrors: 0,
         connectionHealthScore: 1.0, qualityLevel: .full,
         consecutiveErrors: 0, audioEnabled: false
     )

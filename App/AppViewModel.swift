@@ -19,6 +19,11 @@ final class AppViewModel: ObservableObject {
     @Published var qualityLevelLabel: String = "Full"
     @Published var consecutiveErrors: Int = 0
 
+    // Pipeline diagnostics
+    @Published var framesEncoded: UInt64 = 0
+    @Published var framesSent: UInt64 = 0
+    @Published var renderErrors: UInt64 = 0
+
     // Audio stats
     @Published var audioActive: Bool = false
 
@@ -161,6 +166,9 @@ final class AppViewModel: ObservableObject {
             connectionHealthScore = 1.0
             qualityLevelLabel = "Full"
             consecutiveErrors = 0
+            framesEncoded = 0
+            framesSent = 0
+            renderErrors = 0
             audioActive = false
         }
     }
@@ -170,12 +178,22 @@ final class AppViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, let session = self.session else { return }
                 let stats = session.statistics
+
+                // Update connection state from session (fixes "Waiting for Quest..." bug)
+                let sessionState = session.stateDescription
+                if sessionState != self.connectionState {
+                    self.connectionState = sessionState
+                }
+
                 self.fps = stats.fps
                 self.renderLatencyMs = stats.renderLatencyMs
                 self.encodeLatencyMs = stats.encodeLatencyMs
                 self.endToEndLatencyMs = stats.endToEndLatencyMs
                 self.bitrateKbps = stats.bitrateKbps
                 self.frameCount = stats.frameIndex
+                self.framesEncoded = stats.framesEncoded
+                self.framesSent = stats.framesSent
+                self.renderErrors = stats.renderErrors
                 self.connectionHealthScore = stats.connectionHealthScore
                 self.consecutiveErrors = stats.consecutiveErrors
                 self.audioActive = stats.audioEnabled && self.audioEnabled
