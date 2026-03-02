@@ -10,7 +10,9 @@ public final class VideoEncoderSession: @unchecked Sendable {
     private let logger = Logger(subsystem: "com.unitydriver", category: "encoder")
     private var session: VTCompressionSession?
     private let config: EncoderConfiguration
-    private var forceNextIDR = false
+    private var forceNextIDR = true  // First frame must be IDR with SPS/PPS
+    private var encodeCallCount: UInt64 = 0
+    private var callbackCount: UInt64 = 0
 
     /// Called when an encoded frame is ready. Delivers CMSampleBuffer + presentation time.
     public var onEncodedFrame: ((CMSampleBuffer, CMTime) -> Void)?
@@ -34,14 +36,25 @@ public final class VideoEncoderSession: @unchecked Sendable {
         case .hevc: codecType = kCMVideoCodecType_HEVC
         }
 
+        // H.264 hardware encoder limit: max 4096 pixels on any dimension
+        let encodeWidth = config.width
+        let encodeHeight = config.height
+        if config.codec == .h264 && (encodeWidth > 4096 || encodeHeight > 4096) {
+            logger.error("⚠️ H.264 encoder width \(encodeWidth)x\(encodeHeight) exceeds 4096px hardware limit! Encoding will silently fail. Use HEVC or reduce resolution.")
+            throw EncoderError.creationFailed(-12902)  // kVTParameterErr
+        }
+
+        let codecName = config.codec == .h264 ? "H.264" : "HEVC"
+        logger.info("Creating encoder: \(encodeWidth)x\(encodeHeight), codec=\(codecName)")
+
         let encoderSpec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
         ]
 
         let pixelBufferAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey: config.width,
-            kCVPixelBufferHeightKey: config.height,
+            kCVPixelBufferWidthKey: encodeWidth,
+            kCVPixelBufferHeightKey: encodeHeight,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
             kCVPixelBufferMetalCompatibilityKey: true,
         ]
@@ -49,8 +62,8 @@ public final class VideoEncoderSession: @unchecked Sendable {
         var compressionSession: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
-            width: Int32(config.width),
-            height: Int32(config.height),
+            width: Int32(encodeWidth),
+            height: Int32(encodeHeight),
             codecType: codecType,
             encoderSpecification: encoderSpec as CFDictionary,
             imageBufferAttributes: pixelBufferAttrs as CFDictionary,
@@ -61,9 +74,13 @@ public final class VideoEncoderSession: @unchecked Sendable {
         )
 
         guard status == noErr, let session = compressionSession else {
+            logger.error("VTCompressionSessionCreate failed with status: \(status)")
             throw EncoderError.creationFailed(status)
         }
         self.session = session
+        self.encodeCallCount = 0
+        self.callbackCount = 0
+        self.forceNextIDR = true  // Ensure first frame is IDR
 
         // Ultra-low-latency configuration
         setProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
@@ -110,6 +127,18 @@ public final class VideoEncoderSession: @unchecked Sendable {
 
         let propsDict: CFDictionary? = frameProperties.isEmpty ? nil : frameProperties as CFDictionary
 
+        encodeCallCount += 1
+        let frameNum = encodeCallCount
+        let isIDR = !frameProperties.isEmpty
+
+        // Log first few encode attempts for debugging
+        if frameNum <= 5 {
+            let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
+            let pbHeight = CVPixelBufferGetHeight(pixelBuffer)
+            let hasIOSurface = CVPixelBufferGetIOSurface(pixelBuffer) != nil
+            logger.info("Encode #\(frameNum): \(pbWidth)x\(pbHeight), IOSurface=\(hasIOSurface), IDR=\(isIDR), pts=\(presentationTime.value)")
+        }
+
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
@@ -118,15 +147,22 @@ public final class VideoEncoderSession: @unchecked Sendable {
             frameProperties: propsDict,
             infoFlagsOut: nil
         ) { [weak self] status, _, sampleBuffer in
+            guard let self else { return }
+            self.callbackCount += 1
+            if self.callbackCount <= 3 {
+                self.logger.info("Encode callback #\(self.callbackCount): status=\(status), hasSampleBuffer=\(sampleBuffer != nil)")
+            }
             guard status == noErr, let sampleBuffer else {
-                self?.logger.warning("Encode callback error: \(status)")
+                self.logger.warning("Encode callback error: \(status)")
                 return
             }
-            self?.onEncodedFrame?(sampleBuffer, presentationTime)
+            self.onEncodedFrame?(sampleBuffer, presentationTime)
         }
 
         if status != noErr {
-            logger.warning("VTCompressionSessionEncodeFrame failed: \(status)")
+            logger.warning("VTCompressionSessionEncodeFrame failed: \(status) (frame #\(frameNum))")
+        } else if frameNum <= 3 {
+            logger.info("VTCompressionSessionEncodeFrame accepted frame #\(frameNum)")
         }
     }
 

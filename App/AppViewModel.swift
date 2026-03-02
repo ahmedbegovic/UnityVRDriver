@@ -29,7 +29,7 @@ final class AppViewModel: ObservableObject {
 
     // Settings
     @Published var selectedRefreshRate: Int = 90
-    @Published var selectedResolution: Resolution = .quest3
+    @Published var selectedResolution: Resolution = .quest2
     @Published var selectedCodec: String = "H.264"
     @Published var preferUSB: Bool = true
     @Published var audioEnabled: Bool = true
