@@ -2,11 +2,11 @@ import Foundation
 import Network
 import os
 
-/// TCP server transport for QLNK protocol over ADB port forwarding.
+/// TCP server transport for QLNK protocol over ADB reverse port forwarding.
 ///
-/// The Quest companion app connects via `adb forward tcp:9944 tcp:9944`,
-/// which bridges the Quest's localhost:9944 to the Mac's localhost:9944.
-/// This transport listens on port 9944 and accepts the first incoming connection.
+/// Setup: run `adb reverse tcp:9944 tcp:9944` to bridge Quest→Mac.
+/// The Quest companion app connects to its own localhost:9944,
+/// which ADB tunnels to the Mac's localhost:9944 where this server listens.
 public final class TCPServerTransport: @unchecked Sendable, TransportProtocol {
     private let logger = Logger(subsystem: "com.unitydriver", category: "tcp-server")
 

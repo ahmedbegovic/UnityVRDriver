@@ -253,7 +253,7 @@ public final class VRSession: @unchecked Sendable {
     // MARK: - TCP Server Mode (Quest Companion App)
 
     /// Start a TCP server that waits for the Quest companion app to connect
-    /// via ADB port forwarding. Run `adb forward tcp:9944 tcp:9944` first.
+    /// via ADB reverse port forwarding. Run `adb reverse tcp:9944 tcp:9944` first.
     public func startTCPServer() async throws {
         logger.info("Starting TCP server mode — waiting for Quest companion app...")
         state = .discovering

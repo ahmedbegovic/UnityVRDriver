@@ -17,8 +17,8 @@ public final class TransportManager: @unchecked Sendable {
 
     public init() {}
 
-    /// Start a TCP server and wait for a Quest to connect via ADB port forwarding.
-    /// Usage: run `adb forward tcp:9944 tcp:9944` then launch the Quest companion app.
+    /// Start a TCP server and wait for a Quest to connect via ADB reverse port forwarding.
+    /// Usage: run `adb reverse tcp:9944 tcp:9944` then launch the Quest companion app.
     public func listenForConnection(port: UInt16 = 9944) async throws {
         logger.info("Starting TCP server on port \(port), waiting for Quest connection...")
         let tcp = TCPServerTransport(port: port)

@@ -226,7 +226,7 @@ struct MainWindow: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
-                .help("Start TCP server for Quest companion app (run 'adb forward tcp:9944 tcp:9944' first)")
+                .help("Start TCP server for Quest companion app (run 'adb reverse tcp:9944 tcp:9944' first)")
 
                 Button("Loopback Test") {
                     viewModel.startLoopbackTest()
