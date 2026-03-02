@@ -47,13 +47,21 @@ public struct SessionConfiguration: Sendable {
     }
 
     /// Convert to encoder configuration.
+    /// Automatically upgrades to HEVC if H.264 dimensions exceed hardware limits (4096px).
     public func toEncoderConfig() -> EncoderConfiguration {
-        EncoderConfiguration(
+        var encoderCodec: EncoderConfiguration.VideoCodec = codec == .h264 ? .h264 : .hevc
+
+        // H.264 hardware encoder limit: 4096px on any dimension
+        if encoderCodec == .h264 && (totalWidth > 4096 || eyeHeight > 4096) {
+            encoderCodec = .hevc  // Auto-upgrade to HEVC for large resolutions
+        }
+
+        return EncoderConfiguration(
             width: totalWidth,
             height: eyeHeight,
             frameRate: refreshRate,
             bitrate: bitrateKbps * 1000,
-            codec: codec == .h264 ? .h264 : .hevc,
+            codec: encoderCodec,
             profile: .high,
             sliceMode: .perEye
         )
