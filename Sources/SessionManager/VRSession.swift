@@ -250,6 +250,86 @@ public final class VRSession: @unchecked Sendable {
         await runRenderLoop()
     }
 
+    // MARK: - TCP Server Mode (Quest Companion App)
+
+    /// Start a TCP server that waits for the Quest companion app to connect
+    /// via ADB port forwarding. Run `adb forward tcp:9944 tcp:9944` first.
+    public func startTCPServer() async throws {
+        logger.info("Starting TCP server mode — waiting for Quest companion app...")
+        state = .discovering
+
+        try await legacyTransportManager.listenForConnection()
+        state = .connecting
+
+        try await legacyTransportManager.performHandshake()
+        state = .configuring
+
+        // Send config and wait for ack (negotiation may return empty config for ack-only)
+        do {
+            _ = try await legacyTransportManager.negotiate(config: configuration.toConfigPacket())
+        } catch {
+            logger.warning("Config negotiation returned error (continuing): \(error.localizedDescription)")
+        }
+
+        try videoEncoder.configure()
+        try renderer.configure(
+            eyeWidth: configuration.eyeWidth,
+            eyeHeight: configuration.eyeHeight
+        )
+
+        renderer.onGPUComplete = { [weak self] frameIdx, gpuNanos in
+            guard let self else { return }
+            self.latencyTracker.recordGPUTime(frameIndex: frameIdx, gpuNanos: gpuNanos)
+            self.renderer.frameCapture.markAvailable(index: Int(frameIdx % 3))
+        }
+
+        videoEncoder.onEncodedFrame = { [weak self] sampleBuffer, presentationTime in
+            self?.handleLegacyEncodedFrame(sampleBuffer, presentationTime: presentationTime)
+        }
+
+        startLegacyTrackingReceiver()
+        try await performLegacyTimeSync(rounds: 5)
+
+        state = .streaming
+        isStreaming = true
+        logger.info("TCP server session started — streaming to Quest at \(self.configuration.refreshRate)Hz")
+        await runRenderLoop()
+    }
+
+    // MARK: - Loopback Test Mode
+
+    /// Start a loopback test that runs the render + encode pipeline without a Quest connection.
+    /// Useful for verifying Metal rendering and VideoToolbox encoding work on the dev machine.
+    public func startLoopback() async throws {
+        logger.info("Starting loopback test mode...")
+
+        try videoEncoder.configure()
+        try renderer.configure(
+            eyeWidth: configuration.eyeWidth,
+            eyeHeight: configuration.eyeHeight
+        )
+
+        renderer.onGPUComplete = { [weak self] frameIdx, gpuNanos in
+            guard let self else { return }
+            self.latencyTracker.recordGPUTime(frameIndex: frameIdx, gpuNanos: gpuNanos)
+            self.renderer.frameCapture.markAvailable(index: Int(frameIdx % 3))
+        }
+
+        // In loopback mode, just record encode completion (don't send anywhere)
+        videoEncoder.onEncodedFrame = { [weak self] sampleBuffer, presentationTime in
+            guard let self else { return }
+            let currentFrame = UInt64(presentationTime.value)
+            self.latencyTracker.recordEncodeEnd(frameIndex: currentFrame)
+            self.latencyTracker.recordSendTime(frameIndex: currentFrame)
+            self.bitrateController.reportFrameDelivered(rtt: 0.005) // Simulated 5ms RTT
+        }
+
+        state = .streaming
+        isStreaming = true
+        logger.info("Loopback test running at \(self.configuration.refreshRate)Hz")
+        await runRenderLoop()
+    }
+
     public func stop() async {
         isStreaming = false
         state = .disconnected

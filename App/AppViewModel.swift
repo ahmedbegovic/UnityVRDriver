@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import SessionManager
 
 @MainActor
 final class AppViewModel: ObservableObject {
@@ -76,6 +77,67 @@ final class AppViewModel: ObservableObject {
 
                 try await vrSession.start()
                 connectionState = "Streaming"
+            } catch {
+                connectionState = "Error"
+                errorMessage = error.localizedDescription
+                isStreaming = false
+            }
+        }
+    }
+
+    func startTCPServer() {
+        Task {
+            do {
+                let config = SessionConfiguration(
+                    eyeWidth: selectedResolution.eyeWidth,
+                    eyeHeight: selectedResolution.eyeHeight,
+                    refreshRate: selectedRefreshRate,
+                    bitrateKbps: 150_000,
+                    codec: selectedCodec == "HEVC" ? .hevc : .h264,
+                    preferUSB: preferUSB
+                )
+
+                let vrSession = try VRSession(configuration: config)
+                self.session = vrSession
+
+                connectionState = "Waiting for Quest..."
+                isStreaming = true
+                errorMessage = nil
+
+                startStatsUpdater()
+
+                try await vrSession.startTCPServer()
+                connectionState = "Streaming"
+            } catch {
+                connectionState = "Error"
+                errorMessage = error.localizedDescription
+                isStreaming = false
+            }
+        }
+    }
+
+    func startLoopbackTest() {
+        Task {
+            do {
+                let config = SessionConfiguration(
+                    eyeWidth: selectedResolution.eyeWidth,
+                    eyeHeight: selectedResolution.eyeHeight,
+                    refreshRate: selectedRefreshRate,
+                    bitrateKbps: 150_000,
+                    codec: selectedCodec == "HEVC" ? .hevc : .h264,
+                    preferUSB: preferUSB
+                )
+
+                let vrSession = try VRSession(configuration: config)
+                self.session = vrSession
+
+                connectionState = "Loopback Test"
+                isStreaming = true
+                errorMessage = nil
+
+                startStatsUpdater()
+
+                try await vrSession.startLoopback()
             } catch {
                 connectionState = "Error"
                 errorMessage = error.localizedDescription
