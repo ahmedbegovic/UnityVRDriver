@@ -49,6 +49,8 @@ class QLNKClient(
     // Stats
     @Volatile var framesDecoded: Long = 0; private set
     @Volatile var lastFrameTimeNs: Long = 0; private set
+    @Volatile var videoPacketsReceived: Long = 0; private set
+    @Volatile var otherPacketsReceived: Long = 0; private set
 
     /**
      * Connect to the Mac server and perform the QLNK handshake.
@@ -231,15 +233,21 @@ class QLNKClient(
     private suspend fun handlePacket(header: QLNKProtocol.PacketHeader, payload: ByteArray) {
         when (header.type) {
             QLNKProtocol.TYPE_KEEPALIVE -> {
+                otherPacketsReceived++
                 // Respond with keepalive
                 sendPacket(QLNKProtocol.TYPE_KEEPALIVE, ByteArray(0))
             }
 
             QLNKProtocol.TYPE_VIDEO_FRAME -> {
+                videoPacketsReceived++
+                if (videoPacketsReceived == 1L) {
+                    Log.i(TAG, "First video packet received! payload=${payload.size} bytes")
+                }
                 handleVideoFrame(payload)
             }
 
             QLNKProtocol.TYPE_TIME_SYNC -> {
+                otherPacketsReceived++
                 handleTimeSync(payload)
             }
 
@@ -250,7 +258,8 @@ class QLNKClient(
             }
 
             else -> {
-                Log.d(TAG, "Unhandled packet type: 0x${String.format("%04X", header.type)}")
+                otherPacketsReceived++
+                Log.d(TAG, "Unhandled packet type: 0x${String.format("%04X", header.type)}, payload=${payload.size} bytes")
             }
         }
     }

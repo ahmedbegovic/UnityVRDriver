@@ -23,6 +23,7 @@ struct MainWindow: View {
                     // Statistics
                     if viewModel.isStreaming {
                         statisticsSection
+                        pipelineDiagnosticsSection
                         connectionHealthSection
                         audioStatusSection
                     }
@@ -130,6 +131,20 @@ struct MainWindow: View {
                 statRow("Encode", value: String(format: "%.1f", viewModel.encodeLatencyMs), unit: "ms")
                 statRow("End-to-End", value: String(format: "%.1f", viewModel.endToEndLatencyMs), unit: "ms")
                 statRow("Bitrate", value: String(format: "%.0f", viewModel.bitrateKbps / 1000), unit: "Mbps")
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var pipelineDiagnosticsSection: some View {
+        GroupBox("Pipeline") {
+            VStack(spacing: 8) {
+                statRow("Rendered", value: "\(viewModel.frameCount)", unit: "frames")
+                statRow("Encoded", value: "\(viewModel.framesEncoded)", unit: "frames")
+                statRow("Sent", value: "\(viewModel.framesSent)", unit: "frames")
+                if viewModel.renderErrors > 0 {
+                    statRow("Render Errors", value: "\(viewModel.renderErrors)", unit: "")
+                }
             }
             .padding(.vertical, 4)
         }
