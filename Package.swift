@@ -68,11 +68,13 @@ let package = Package(
         .target(
             name: "OpenXRRuntime",
             dependencies: [
-                "TrackingSystem", "MetalRenderer", "SessionManager",
+                "TrackingSystem", "MetalRenderer",
+                "VideoEncoder", "QuestTransport",
             ],
             exclude: ["openxr_runtime.json"],
             linkerSettings: [
                 .linkedFramework("Metal"),
+                .linkedFramework("CoreMedia"),
             ]
         ),
         .executableTarget(

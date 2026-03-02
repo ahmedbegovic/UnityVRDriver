@@ -2,9 +2,11 @@ import Foundation
 import os
 import simd
 import Metal
+import CoreMedia
 import TrackingSystem
 import MetalRenderer
-import SessionManager
+import VideoEncoder
+import QuestTransport
 
 // MARK: - Handle Registry
 
@@ -59,7 +61,15 @@ public final class OpenXRRuntimeEngine: @unchecked Sendable {
     private var eventQueue: [OpenXREvent] = []
     private let eventLock = NSLock()
 
+    // Metal graphics binding from Unity
+    private(set) var metalCommandQueue: (any MTLCommandQueue)?
+
     private init() {}
+
+    func setMetalCommandQueue(_ queue: any MTLCommandQueue) {
+        metalCommandQueue = queue
+        logger.info("Metal command queue set from graphics binding (device: \(queue.device.name))")
+    }
 
     // MARK: - Path Interning
 
@@ -120,11 +130,15 @@ final class OpenXRSession {
     // Underlying subsystems
     var trackingManager: TrackingManager?
     var renderer: Renderer?
-    var vrSession: VRSession?
 
     // Frame timing
     var frameIndex: UInt64 = 0
     var displayPeriodNanos: Int64 = 11_111_111 // ~90Hz
+
+    // Transport and encoding for streaming to Quest
+    var videoEncoder: VideoEncoderSession?
+    var framePacketizer: FramePacketizer?
+    var transportManager: TransportManager?
 
     // Attached action sets
     var attachedActionSets: [UInt64] = []
@@ -281,6 +295,75 @@ extension OpenXRRuntimeEngine {
             return (XR_ERROR_RUNTIME_FAILURE, XR_NULL_HANDLE)
         }
 
+        // Initialize transport and encoding pipeline
+        let transport = TransportManager()
+        session.transportManager = transport
+
+        let encoder = VideoEncoderSession()
+        session.videoEncoder = encoder
+
+        let packetizer = FramePacketizer()
+        session.framePacketizer = packetizer
+
+        // Wire encoder output → packetize → send via transport
+        var frameCounter: UInt64 = 0
+        encoder.onEncodedFrame = { [weak session] sampleBuffer, presentationTime in
+            guard let session = session,
+                  let packetizer = session.framePacketizer,
+                  let transport = session.transportManager else { return }
+
+            frameCounter += 1
+            let poseTimestamp = session.trackingManager?.currentHeadPose.timestamp ?? 0
+            let packets = packetizer.packetize(
+                sampleBuffer: sampleBuffer,
+                frameIndex: frameCounter,
+                poseTimestamp: poseTimestamp,
+                sequenceBase: UInt32(frameCounter * 100)
+            )
+
+            Task {
+                for packet in packets {
+                    let wireData = packet.serialize()
+                    do {
+                        try await transport.sendPacket(
+                            type: .videoFrame,
+                            payload: wireData,
+                            channel: .video,
+                            priority: .normal
+                        )
+                    } catch {
+                        // Transport error — request IDR on next opportunity
+                        encoder.forceIDR()
+                    }
+                }
+            }
+        }
+
+        // Start TCP server listening for Quest connection in background
+        Task {
+            do {
+                self.logger.info("Starting TCP server for Quest connection...")
+                try await transport.listenForConnection()
+                try await transport.performHandshake()
+
+                // Configure video encoder with transport-negotiated settings
+                try encoder.configure()
+
+                // Configure renderer for the connected Quest's resolution
+                try session.renderer?.configure(
+                    eyeWidth: 2064,
+                    eyeHeight: 2208
+                )
+
+                // Start receiving tracking data from Quest
+                self.startTrackingReceiver(session: session, transport: transport)
+
+                self.logger.info("Quest connected — streaming pipeline ready")
+            } catch {
+                self.logger.error("Transport setup failed: \(error.localizedDescription)")
+            }
+        }
+
         let handle = handles.allocate(session)
         instance.sessions.append(handle)
 
@@ -291,6 +374,21 @@ extension OpenXRRuntimeEngine {
 
         logger.info("OpenXR session created (handle: \(handle))")
         return (XR_SUCCESS, handle)
+    }
+
+    /// Receive tracking data from Quest and feed into TrackingManager.
+    private func startTrackingReceiver(session: OpenXRSession, transport: TransportManager) {
+        let trackingStream = transport.receiveChannel(.tracking)
+        Task {
+            for await data in trackingStream {
+                // Channel data includes QLNK header (16 bytes) + payload
+                guard data.count >= QuestPacketHeader.size else { continue }
+                guard let header = QuestPacketHeader.deserialize(from: data) else { continue }
+                let payloadStart = QuestPacketHeader.size
+                let payload = data.subdata(in: payloadStart..<data.count)
+                session.trackingManager?.processTrackingData(payload, packetType: header.type.rawValue)
+            }
+        }
     }
 
     func beginSession(_ sessionHandle: XrSession) -> XrResult {
@@ -339,9 +437,16 @@ extension OpenXRRuntimeEngine {
     }
 
     func destroySession(_ sessionHandle: XrSession) -> XrResult {
-        guard handles.resolve(sessionHandle, as: OpenXRSession.self) != nil else {
+        guard let session = handles.resolve(sessionHandle, as: OpenXRSession.self) else {
             return XR_ERROR_HANDLE_INVALID
         }
+        // Tear down transport and encoder
+        if let transport = session.transportManager {
+            Task { await transport.disconnect() }
+        }
+        session.videoEncoder = nil
+        session.framePacketizer = nil
+        session.transportManager = nil
         handles.remove(sessionHandle)
         logger.info("OpenXR session destroyed")
         return XR_SUCCESS
@@ -387,6 +492,28 @@ extension OpenXRRuntimeEngine {
         }
         session.frameActive = false
         return XR_SUCCESS
+    }
+
+    /// Called from xrEndFrame after parsing the submitted composition layers.
+    /// Reads the swapchain texture and feeds it to the video encoder for streaming to Quest.
+    func captureSubmittedFrame(sessionHandle: XrSession, swapchainHandle: XrSwapchain) {
+        guard let session = handles.resolve(sessionHandle, as: OpenXRSession.self) else { return }
+        guard handles.resolve(swapchainHandle, as: OpenXRSwapchain.self) != nil else { return }
+        guard let renderer = session.renderer else { return }
+
+        // Get the last released swapchain image index for capture
+        let frameIndex = session.frameIndex
+        let textureIndex = Int(frameIndex % 3) // Triple-buffered
+
+        // Get the zero-copy CVPixelBuffer from the frame capture system
+        let pixelBuffer = renderer.frameCapture.pixelBuffer(at: textureIndex)
+
+        // Feed to the video encoder if the session has one configured
+        if let encoder = session.videoEncoder {
+            let pts = CMTime(value: Int64(frameIndex), timescale: CMTimeScale(90))
+            let poseTimestamp = session.trackingManager?.currentHeadPose.timestamp ?? 0
+            encoder.encode(pixelBuffer: pixelBuffer, presentationTime: pts, poseTimestamp: poseTimestamp)
+        }
     }
 
     // MARK: Views

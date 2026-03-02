@@ -5,18 +5,55 @@
 /// aren't directly representable in C — data is read/written via raw memory access.
 
 import Foundation
+import Metal
 
 private let runtime = OpenXRRuntimeEngine.shared
 
 // MARK: - Instance Lifecycle
+
+@_cdecl("xrEnumerateInstanceExtensionProperties")
+public func xrEnumerateInstanceExtensionProperties(
+    _ layerName: UnsafePointer<CChar>?, _ propertyCapacityInput: UInt32,
+    _ propertyCountOutput: UnsafeMutablePointer<UInt32>, _ properties: UnsafeMutableRawPointer?
+) -> XrResult {
+    // Extensions we support: XR_KHR_metal_enable
+    let extensions: [(name: String, version: UInt32)] = [
+        ("XR_KHR_metal_enable", 1),
+    ]
+    propertyCountOutput.pointee = UInt32(extensions.count)
+    if propertyCapacityInput == 0 { return XR_SUCCESS }
+    if let ptr = properties {
+        // XrExtensionProperties layout: type(4) + pad(4) + next(8@8) + extensionName[128@16] + extensionVersion(4@144)
+        let stride = 148 // Aligned to 4
+        for i in 0..<min(Int(propertyCapacityInput), extensions.count) {
+            let entry = ptr.advanced(by: i * stride)
+            let namePtr = entry.advanced(by: 16).assumingMemoryBound(to: CChar.self)
+            memset(namePtr, 0, 128)
+            extensions[i].name.withCString { src in _ = strncpy(namePtr, src, 127) }
+            entry.advanced(by: 144).storeBytes(of: extensions[i].version, as: UInt32.self)
+        }
+    }
+    return XR_SUCCESS
+}
 
 @_cdecl("xrCreateInstance")
 public func xrCreateInstance(
     _ createInfo: UnsafeRawPointer?,
     _ instance: UnsafeMutablePointer<XrInstance>
 ) -> XrResult {
-    let appName = "OpenXRApp"
-    let appVersion: UInt32 = 1
+    // XrInstanceCreateInfo layout:
+    //   type(4) + pad(4) + next(8) + createFlags(8) + applicationInfo.applicationName[128](offset 24)
+    //   applicationInfo.applicationVersion(offset 152) + engineName[128](offset 156)
+    //   engineInfo.engineVersion(offset 284) + apiVersion(offset 288)
+    var appName = "OpenXRApp"
+    var appVersion: UInt32 = 1
+    if let info = createInfo {
+        // Read application name (null-terminated C string at offset 24)
+        let namePtr = info.advanced(by: 24).assumingMemoryBound(to: CChar.self)
+        appName = String(cString: namePtr)
+        // Read application version at offset 152
+        appVersion = info.advanced(by: 152).load(as: UInt32.self)
+    }
     let (result, handle) = runtime.createInstance(applicationName: appName, applicationVersion: appVersion)
     instance.pointee = handle
     return result
@@ -30,6 +67,15 @@ public func xrDestroyInstance(_ instance: XrInstance) -> XrResult {
 @_cdecl("xrGetInstanceProperties")
 public func xrGetInstanceProperties(_ instance: XrInstance, _ properties: UnsafeMutableRawPointer?) -> XrResult {
     guard runtime.handles.resolve(instance, as: OpenXRInstance.self) != nil else { return XR_ERROR_HANDLE_INVALID }
+    guard let ptr = properties else { return XR_ERROR_VALIDATION_FAILURE }
+    // XrInstanceProperties layout: type(4) + pad(4) + next(8) + runtimeVersion(8) + runtimeName[128]
+    // XR_MAKE_VERSION(1, 1, 0) = (1 << 48) | (1 << 32) | 0
+    let runtimeVersion: UInt64 = (1 << 48) | (1 << 32) | 0
+    ptr.advanced(by: 16).storeBytes(of: runtimeVersion, as: UInt64.self)
+    let name = "UnityDriver OpenXR Runtime"
+    let namePtr = ptr.advanced(by: 24).assumingMemoryBound(to: CChar.self)
+    memset(namePtr, 0, 128)
+    name.withCString { src in _ = strncpy(namePtr, src, 127) }
     return XR_SUCCESS
 }
 
@@ -61,6 +107,24 @@ public func xrGetSystem(_ instance: XrInstance, _ getInfo: UnsafeRawPointer?, _ 
 public func xrGetSystemProperties(_ instance: XrInstance, _ systemId: XrSystemId, _ properties: UnsafeMutableRawPointer?) -> XrResult {
     guard runtime.handles.resolve(instance, as: OpenXRInstance.self) != nil else { return XR_ERROR_HANDLE_INVALID }
     guard systemId != XR_NULL_SYSTEM_ID else { return XR_ERROR_SYSTEM_INVALID }
+    guard let ptr = properties else { return XR_ERROR_VALIDATION_FAILURE }
+    // XrSystemProperties layout:
+    //   type(4) + pad(4) + next(8) + systemId(8@16) + vendorId(4@24) + systemName[256@28]
+    //   graphicsProperties(12@284): maxSwapchainImageHeight(4), maxSwapchainImageWidth(4), maxLayerCount(4)
+    //   trackingProperties(8@296): orientationTracking(4), positionTracking(4)
+    ptr.advanced(by: 16).storeBytes(of: systemId, as: XrSystemId.self)
+    ptr.advanced(by: 24).storeBytes(of: UInt32(0), as: UInt32.self) // vendorId
+    let sysName = "UnityDriver Quest Streaming"
+    let namePtr = ptr.advanced(by: 28).assumingMemoryBound(to: CChar.self)
+    memset(namePtr, 0, 256)
+    sysName.withCString { src in _ = strncpy(namePtr, src, 255) }
+    // Graphics properties
+    ptr.advanced(by: 284).storeBytes(of: UInt32(4096), as: UInt32.self) // maxSwapchainImageHeight
+    ptr.advanced(by: 288).storeBytes(of: UInt32(4096), as: UInt32.self) // maxSwapchainImageWidth
+    ptr.advanced(by: 292).storeBytes(of: UInt32(16), as: UInt32.self)   // maxLayerCount
+    // Tracking properties
+    ptr.advanced(by: 296).storeBytes(of: XR_TRUE, as: XrBool32.self)    // orientationTracking
+    ptr.advanced(by: 300).storeBytes(of: XR_TRUE, as: XrBool32.self)    // positionTracking
     return XR_SUCCESS
 }
 
@@ -68,7 +132,26 @@ public func xrGetSystemProperties(_ instance: XrInstance, _ systemId: XrSystemId
 
 @_cdecl("xrCreateSession")
 public func xrCreateSession(_ instance: XrInstance, _ createInfo: UnsafeRawPointer?, _ session: UnsafeMutablePointer<XrSession>) -> XrResult {
-    let systemId: XrSystemId = 1
+    // XrSessionCreateInfo layout: type(4) + pad(4) + next(8@8) + createFlags(8@16) + systemId(8@24)
+    var systemId: XrSystemId = 1
+    if let info = createInfo {
+        systemId = info.advanced(by: 24).load(as: XrSystemId.self)
+        // Walk the next chain to find XrGraphicsBindingMetalKHR (type = 1000093000)
+        var nextPtr = info.advanced(by: 8).load(as: UnsafeRawPointer?.self)
+        while let next = nextPtr {
+            let structType = next.load(as: Int32.self)
+            if structType == XR_TYPE_GRAPHICS_BINDING_METAL_KHR {
+                // XrGraphicsBindingMetalKHR: type(4) + pad(4) + next(8@8) + commandQueue(8@16)
+                let cmdQueuePtr = next.advanced(by: 16).load(as: UnsafeRawPointer?.self)
+                if let ptr = cmdQueuePtr {
+                    let cmdQueue = Unmanaged<MTLCommandQueue>.fromOpaque(ptr).takeUnretainedValue()
+                    runtime.setMetalCommandQueue(cmdQueue as any MTLCommandQueue)
+                }
+                break
+            }
+            nextPtr = next.advanced(by: 8).load(as: UnsafeRawPointer?.self)
+        }
+    }
     let (result, handle) = runtime.createSession(instanceHandle: instance, systemId: systemId)
     session.pointee = handle
     return result
@@ -90,13 +173,23 @@ public func xrRequestExitSession(_ session: XrSession) -> XrResult { runtime.req
 
 @_cdecl("xrWaitFrame")
 public func xrWaitFrame(_ session: XrSession, _ frameWaitInfo: UnsafeRawPointer?, _ frameStateOut: UnsafeMutableRawPointer?) -> XrResult {
+    // Frame pacing: sleep until next display time to throttle to target refresh rate
+    if let sess = runtime.handles.resolve(session, as: OpenXRSession.self), sess.isRunning {
+        let now = Int64(mach_absolute_time())
+        let targetTime = sess.predictedDisplayTimeNanos
+        let sleepNanos = targetTime - now - sess.displayPeriodNanos
+        if sleepNanos > 1_000_000 && sleepNanos < sess.displayPeriodNanos {
+            Thread.sleep(forTimeInterval: Double(sleepNanos) / 1_000_000_000.0)
+        }
+    }
+
     let (result, state) = runtime.waitFrame(session)
     guard let ptr = frameStateOut else { return result }
-    // XrFrameState layout: type(4) + next(8) + predictedDisplayTime(8) + predictedDisplayPeriod(8) + shouldRender(4)
+    // XrFrameState layout: type(4) + pad(4) + next(8@8) + predictedDisplayTime(8@16) + predictedDisplayPeriod(8@24) + shouldRender(4@32)
     ptr.storeBytes(of: state.type, as: Int32.self)
-    ptr.advanced(by: 12).storeBytes(of: state.predictedDisplayTime, as: XrTime.self)
-    ptr.advanced(by: 20).storeBytes(of: state.predictedDisplayPeriod, as: XrDuration.self)
-    ptr.advanced(by: 28).storeBytes(of: state.shouldRender, as: XrBool32.self)
+    ptr.advanced(by: 16).storeBytes(of: state.predictedDisplayTime, as: XrTime.self)
+    ptr.advanced(by: 24).storeBytes(of: state.predictedDisplayPeriod, as: XrDuration.self)
+    ptr.advanced(by: 32).storeBytes(of: state.shouldRender, as: XrBool32.self)
     return result
 }
 
@@ -104,7 +197,40 @@ public func xrWaitFrame(_ session: XrSession, _ frameWaitInfo: UnsafeRawPointer?
 public func xrBeginFrame(_ session: XrSession, _ frameBeginInfo: UnsafeRawPointer?) -> XrResult { runtime.beginFrame(session) }
 
 @_cdecl("xrEndFrame")
-public func xrEndFrame(_ session: XrSession, _ frameEndInfo: UnsafeRawPointer?) -> XrResult { runtime.endFrame(session) }
+public func xrEndFrame(_ session: XrSession, _ frameEndInfo: UnsafeRawPointer?) -> XrResult {
+    // Parse XrFrameEndInfo to intercept submitted layers for video encoding
+    // XrFrameEndInfo layout: type(4) + pad(4) + next(8@8) + displayTime(8@16) +
+    //   environmentBlendMode(4@24) + layerCount(4@28) + layers(8@32)
+    if let info = frameEndInfo {
+        let layerCount = info.advanced(by: 28).load(as: UInt32.self)
+        if layerCount > 0 {
+            let layersPtr = info.advanced(by: 32).load(as: UnsafePointer<UnsafeRawPointer?>.self)
+            // Look through layers for projection layer to get swapchain handles
+            for i in 0..<Int(layerCount) {
+                guard let layerPtr = layersPtr[i] else { continue }
+                let layerType = layerPtr.load(as: Int32.self)
+                // XrCompositionLayerProjection type = 37 (XR_TYPE_COMPOSITION_LAYER_PROJECTION)
+                if layerType == 37 {
+                    // XrCompositionLayerProjection:
+                    //   type(4) + pad(4) + next(8@8) + layerFlags(8@16) + space(8@24) +
+                    //   viewCount(4@32) + pad(4) + views(8@40)
+                    let viewCount = layerPtr.advanced(by: 32).load(as: UInt32.self)
+                    if viewCount > 0 {
+                        let viewsPtr = layerPtr.advanced(by: 40).load(as: UnsafeRawPointer.self)
+                        // XrCompositionLayerProjectionView layout (64-bit):
+                        //   type(4@0) + pad(4) + next(8@8) + pose(28@16) + fov(16@44) + pad(4@60) +
+                        //   subImage.swapchain(8@64) + subImage.imageRect(16@72) + subImage.imageArrayIndex(4@88)
+                        //   Total stride: 96 (padded to 8-byte alignment)
+                        let swapchainHandle = viewsPtr.advanced(by: 64).load(as: XrSwapchain.self)
+                        runtime.captureSubmittedFrame(sessionHandle: session, swapchainHandle: swapchainHandle)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    return runtime.endFrame(session)
+}
 
 // MARK: - Views
 
@@ -298,7 +424,17 @@ public func xrEnumerateSwapchainImages(_ swapchain: XrSwapchain, _ imageCapacity
 
 @_cdecl("xrCreateActionSet")
 public func xrCreateActionSet(_ instance: XrInstance, _ createInfo: UnsafeRawPointer?, _ actionSet: UnsafeMutablePointer<XrActionSet>) -> XrResult {
-    let (result, handle) = runtime.createActionSet(name: "default", localizedName: "Default Action Set", priority: 0)
+    // XrActionSetCreateInfo: type(4) + pad(4) + next(8@8) + actionSetName[64@16] +
+    //   localizedActionSetName[128@80] + priority(4@208)
+    var name = "default"
+    var localizedName = "Default Action Set"
+    var priority: UInt32 = 0
+    if let info = createInfo {
+        name = String(cString: info.advanced(by: 16).assumingMemoryBound(to: CChar.self))
+        localizedName = String(cString: info.advanced(by: 80).assumingMemoryBound(to: CChar.self))
+        priority = info.advanced(by: 208).load(as: UInt32.self)
+    }
+    let (result, handle) = runtime.createActionSet(name: name, localizedName: localizedName, priority: priority)
     actionSet.pointee = handle
     return result
 }
@@ -308,9 +444,23 @@ public func xrDestroyActionSet(_ actionSet: XrActionSet) -> XrResult { runtime.d
 
 @_cdecl("xrCreateAction")
 public func xrCreateAction(_ actionSet: XrActionSet, _ createInfo: UnsafeRawPointer?, _ action: UnsafeMutablePointer<XrAction>) -> XrResult {
+    // XrActionCreateInfo: type(4) + pad(4) + next(8@8) + actionName[64@16] + actionType(4@80) +
+    //   countSubactionPaths(4@84) + subactionPaths(8@88) + localizedActionName[128@96]
+    var name = "action"
+    var localizedName = "Action"
     var actionType: Int32 = XR_ACTION_TYPE_BOOLEAN_INPUT
-    if let info = createInfo { actionType = info.advanced(by: 16).load(as: Int32.self) }
-    let (result, handle) = runtime.createAction(actionSetHandle: actionSet, name: "action", localizedName: "Action", actionType: actionType, subactionPaths: [])
+    var subactionPaths: [XrPath] = []
+    if let info = createInfo {
+        name = String(cString: info.advanced(by: 16).assumingMemoryBound(to: CChar.self))
+        actionType = info.advanced(by: 80).load(as: Int32.self)
+        localizedName = String(cString: info.advanced(by: 96).assumingMemoryBound(to: CChar.self))
+        let subCount = info.advanced(by: 84).load(as: UInt32.self)
+        if subCount > 0 {
+            let pathsPtr = info.advanced(by: 88).load(as: UnsafePointer<XrPath>.self)
+            for i in 0..<Int(subCount) { subactionPaths.append(pathsPtr[i]) }
+        }
+    }
+    let (result, handle) = runtime.createAction(actionSetHandle: actionSet, name: name, localizedName: localizedName, actionType: actionType, subactionPaths: subactionPaths)
     action.pointee = handle
     return result
 }
@@ -388,6 +538,55 @@ public func xrGetActionStatePose(_ session: XrSession, _ getInfo: UnsafeRawPoint
     return result
 }
 
+@_cdecl("xrSuggestInteractionProfileBindings")
+public func xrSuggestInteractionProfileBindings(_ instance: XrInstance, _ suggestedBindings: UnsafeRawPointer?) -> XrResult {
+    // Accept and store interaction profile bindings — we support any profile
+    guard runtime.handles.resolve(instance, as: OpenXRInstance.self) != nil else { return XR_ERROR_HANDLE_INVALID }
+    return XR_SUCCESS
+}
+
+@_cdecl("xrGetCurrentInteractionProfile")
+public func xrGetCurrentInteractionProfile(_ session: XrSession, _ topLevelUserPath: XrPath, _ interactionProfile: UnsafeMutableRawPointer?) -> XrResult {
+    guard runtime.handles.resolve(session, as: OpenXRSession.self) != nil else { return XR_ERROR_HANDLE_INVALID }
+    if let ptr = interactionProfile {
+        // XrInteractionProfileState: type(4) + pad(4) + next(8@8) + interactionProfile(8@16)
+        // Return Oculus Touch profile path
+        let profilePath = runtime.internPath("/interaction_profiles/oculus/touch_controller")
+        ptr.advanced(by: 16).storeBytes(of: profilePath, as: XrPath.self)
+    }
+    return XR_SUCCESS
+}
+
+@_cdecl("xrGetActionStateVector2f")
+public func xrGetActionStateVector2f(_ session: XrSession, _ getInfo: UnsafeRawPointer?, _ stateOut: UnsafeMutableRawPointer?) -> XrResult {
+    guard runtime.handles.resolve(session, as: OpenXRSession.self) != nil else { return XR_ERROR_HANDLE_INVALID }
+    // XrActionStateVector2f: type(4) + pad(4) + next(8@8) + currentState.x(4@16) + currentState.y(4@20)
+    //   + changedSinceLastSync(4@24) + lastChangeTime(8@28) + isActive(4@36)
+    if let ptr = stateOut {
+        let typeVal: Int32 = 55 // XR_TYPE_ACTION_STATE_VECTOR2F
+        ptr.storeBytes(of: typeVal, as: Int32.self)
+        ptr.advanced(by: 16).storeBytes(of: Float(0), as: Float.self) // x
+        ptr.advanced(by: 20).storeBytes(of: Float(0), as: Float.self) // y
+        ptr.advanced(by: 24).storeBytes(of: XR_FALSE, as: XrBool32.self)
+        ptr.advanced(by: 28).storeBytes(of: XrTime(0), as: XrTime.self)
+        ptr.advanced(by: 36).storeBytes(of: XR_FALSE, as: XrBool32.self)
+    }
+    return XR_SUCCESS
+}
+
+@_cdecl("xrApplyHapticFeedback")
+public func xrApplyHapticFeedback(_ session: XrSession, _ hapticActionInfo: UnsafeRawPointer?, _ hapticFeedback: UnsafeRawPointer?) -> XrResult {
+    // No haptics over streaming — accept silently
+    guard runtime.handles.resolve(session, as: OpenXRSession.self) != nil else { return XR_ERROR_HANDLE_INVALID }
+    return XR_SUCCESS
+}
+
+@_cdecl("xrStopHapticFeedback")
+public func xrStopHapticFeedback(_ session: XrSession, _ hapticActionInfo: UnsafeRawPointer?) -> XrResult {
+    guard runtime.handles.resolve(session, as: OpenXRSession.self) != nil else { return XR_ERROR_HANDLE_INVALID }
+    return XR_SUCCESS
+}
+
 @_cdecl("xrCreateActionSpace")
 public func xrCreateActionSpace(_ session: XrSession, _ createInfo: UnsafeRawPointer?, _ space: UnsafeMutablePointer<XrSpace>) -> XrResult {
     var actionHandle: XrAction = XR_NULL_HANDLE
@@ -459,6 +658,24 @@ public func xrEnumerateEnvironmentBlendModes(_ instance: XrInstance, _ systemId:
     return XR_SUCCESS
 }
 
+// MARK: - Graphics Requirements
+
+@_cdecl("xrGetGraphicsRequirementsMetalKHR")
+public func xrGetGraphicsRequirementsMetalKHR(_ instance: XrInstance, _ systemId: XrSystemId, _ graphicsRequirements: UnsafeMutableRawPointer?) -> XrResult {
+    guard runtime.handles.resolve(instance, as: OpenXRInstance.self) != nil else { return XR_ERROR_HANDLE_INVALID }
+    guard systemId != XR_NULL_SYSTEM_ID else { return XR_ERROR_SYSTEM_INVALID }
+    if let ptr = graphicsRequirements {
+        // XrGraphicsRequirementsMetalKHR: type(4) + pad(4) + next(8@8) + metalDevice(8@16)
+        ptr.storeBytes(of: XR_TYPE_GRAPHICS_REQUIREMENTS_METAL_KHR, as: Int32.self)
+        // Write the default Metal device pointer
+        if let device = MTLCreateSystemDefaultDevice() {
+            let devicePtr = Unmanaged.passUnretained(device as AnyObject).toOpaque()
+            ptr.advanced(by: 16).storeBytes(of: devicePtr, as: UnsafeRawPointer.self)
+        }
+    }
+    return XR_SUCCESS
+}
+
 // MARK: - Function Loader
 
 /// xrGetInstanceProcAddr — the core OpenXR function loader.
@@ -486,12 +703,22 @@ public func xrGetInstanceProcAddr(_ instance: XrInstance, _ name: UnsafePointer<
 /// runtime compatibility and get the xrGetInstanceProcAddr function pointer.
 @_cdecl("xrNegotiateLoaderRuntimeInterface")
 public func xrNegotiateLoaderRuntimeInterface(_ loaderInfo: UnsafeRawPointer?, _ runtimeRequest: UnsafeMutableRawPointer?) -> XrResult {
-    if let request = runtimeRequest {
-        guard let handle = dlopen(nil, RTLD_LAZY) else { return XR_ERROR_RUNTIME_FAILURE }
-        defer { dlclose(handle) }
-        if let funcPtr = dlsym(handle, "xrGetInstanceProcAddr") {
-            request.advanced(by: 24).storeBytes(of: UnsafeRawPointer(funcPtr), as: UnsafeRawPointer.self)
-        }
-    }
+    // XrNegotiateRuntimeRequest layout:
+    //   structType(4@0) + structVersion(4@4) + structSize(8@8) +
+    //   runtimeInterfaceVersion(8@16) + runtimeApiVersion(8@24) + getInstanceProcAddr(8@32)
+    guard let request = runtimeRequest else { return XR_ERROR_RUNTIME_FAILURE }
+
+    // Set runtime interface version (1 = current)
+    request.advanced(by: 16).storeBytes(of: UInt64(1), as: UInt64.self)
+    // Set runtime API version: XR_MAKE_VERSION(1, 1, 0)
+    let apiVersion: UInt64 = (1 << 48) | (1 << 32) | 0
+    request.advanced(by: 24).storeBytes(of: apiVersion, as: UInt64.self)
+
+    // Set getInstanceProcAddr function pointer at offset 32
+    guard let handle = dlopen(nil, RTLD_LAZY) else { return XR_ERROR_RUNTIME_FAILURE }
+    defer { dlclose(handle) }
+    guard let funcPtr = dlsym(handle, "xrGetInstanceProcAddr") else { return XR_ERROR_RUNTIME_FAILURE }
+    request.advanced(by: 32).storeBytes(of: UnsafeRawPointer(funcPtr), as: UnsafeRawPointer.self)
+
     return XR_SUCCESS
 }
