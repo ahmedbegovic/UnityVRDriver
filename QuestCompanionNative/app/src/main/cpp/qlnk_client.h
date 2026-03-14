@@ -39,6 +39,9 @@ public:
     /// Request an IDR frame (keyframe).
     void request_idr();
 
+    /// Send a frame acknowledgment with credit-based flow control.
+    void send_frame_ack(uint64_t last_rendered_frame, uint8_t available_credits);
+
     bool is_connected() const { return connected_.load(); }
 
     // Stats

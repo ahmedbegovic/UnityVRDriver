@@ -58,10 +58,15 @@ static void connect_to_mac(AppState* state) {
         callbacks.on_video_frame = [state](uint64_t frame_index, uint64_t encoded_timestamp_ns, bool is_idr,
                                            const uint8_t* nal_data, size_t nal_len) {
             if (!state->decoder_ready.load()) return;
-            // Use frame_index as presentation timestamp (in microseconds).
-            // encoded_timestamp_ns can be 0 when no Quest tracking is connected,
-            // and MediaCodec stalls on duplicate timestamps.
-            int64_t ts = static_cast<int64_t>(frame_index) * 13889; // ~72fps in microseconds
+            // Use real encoder timestamp (nanoseconds → microseconds) when available.
+            // Fall back to monotonic frame_index-based timestamps for initial frames
+            // before tracking is active (MediaCodec stalls on duplicate timestamps).
+            int64_t ts;
+            if (encoded_timestamp_ns > 0) {
+                ts = static_cast<int64_t>(encoded_timestamp_ns / 1000);
+            } else {
+                ts = static_cast<int64_t>(frame_index) * 13889; // ~72fps fallback
+            }
             state->decoder.queue_nal(nal_data, nal_len, is_idr, ts);
         };
 
@@ -249,7 +254,17 @@ void android_main(struct android_app* app) {
         if (state.xr.should_render()) {
             // Update decoded video texture (makes latest frame available on OES texture)
             if (state.decoder_ready.load()) {
-                state.decoder.update_texture();
+                if (state.decoder.update_texture()) {
+                    // Send credit-based ack to Mac: we rendered a frame, allow 2 in-flight
+                    std::shared_ptr<QLNKClient> ack_client;
+                    {
+                        std::lock_guard<std::mutex> lock(state.client_mutex);
+                        ack_client = state.client;
+                    }
+                    if (ack_client && ack_client->is_connected()) {
+                        ack_client->send_frame_ack(state.decoder.decoded_frames(), 3);
+                    }
+                }
             }
 
             // Get head pose

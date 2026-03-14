@@ -9,7 +9,8 @@ import QuestTransport
 ///
 /// Responsibilities:
 /// - IDR gating: drops P-frames until the first keyframe after connection
-/// - Backpressure: blocks on synchronous TCP sends so frames queue naturally
+/// - Credit-based backpressure: only sends when Quest reports available credits
+/// - Completion-driven sends: no Thread.sleep, no DispatchSemaphore
 /// - Reconnection: resets state when a new Quest connects
 public final class FrameDispatcher: @unchecked Sendable {
     private let logger = Logger(subsystem: "com.unitydriver", category: "dispatcher")
@@ -27,9 +28,10 @@ public final class FrameDispatcher: @unchecked Sendable {
     private var state: State = .waitingForIDR
     private var frameCounter: UInt64 = 0
 
-    // Backpressure — atomic pending count
-    private let pendingCount = ManagedAtomic<Int32>(0)
-    private static let maxPending: Int32 = 3
+    // Credit-based backpressure — only accessed on `queue`
+    // credits tracks how many more frames we're allowed to send.
+    // Each send decrements credits; each Quest ack replenishes them.
+    private var credits: Int = 3
 
     public init(encoder: VideoEncoderSession, packetizer: FramePacketizer) {
         self.encoder = encoder
@@ -47,6 +49,7 @@ public final class FrameDispatcher: @unchecked Sendable {
         queue.async {
             self.state = .waitingForIDR
             self.frameCounter = 0
+            self.credits = 3
             self.encoder.forceIDR()
             self.logger.info("FrameDispatcher: reset for new connection, waiting for IDR")
         }
@@ -72,6 +75,13 @@ public final class FrameDispatcher: @unchecked Sendable {
         }
     }
 
+    /// Called when the Quest sends a frame acknowledgment with credits.
+    public func receiveFrameAck(lastRenderedFrame: UInt64, availableCredits: UInt8) {
+        queue.async {
+            self.credits = Int(availableCredits)
+        }
+    }
+
     // MARK: - Frame Dispatch
 
     /// Called from VideoToolbox's encoder callback thread.
@@ -85,19 +95,10 @@ public final class FrameDispatcher: @unchecked Sendable {
         guard hasTransport else { return }
 
         let isIDR = Self.isKeyframe(sampleBuffer)
-
-        // Backpressure: if too many frames pending on the queue, drop non-IDR
-        let pending = pendingCount.wrappingIncrementThenLoad(ordering: .relaxed)
-        if pending > Self.maxPending && !isIDR {
-            pendingCount.wrappingDecrementThenLoad(ordering: .relaxed)
-            return
-        }
-
         let retainedBuffer = sampleBuffer
 
         queue.async { [weak self] in
             guard let self else { return }
-            defer { self.pendingCount.wrappingDecrementThenLoad(ordering: .relaxed) }
 
             // IDR gating
             switch self.state {
@@ -119,36 +120,76 @@ public final class FrameDispatcher: @unchecked Sendable {
 
             self.frameCounter += 1
             if self.frameCounter <= 20 || self.frameCounter % 72 == 0 {
-                NSLog("[FrameDispatcher] sending frame %llu (pending=%d)", self.frameCounter, self.pendingCount.load())
+                self.logger.info("frame \(self.frameCounter) (credits=\(self.credits))")
             }
-            let packets = self.packetizer.packetize(
+
+            if self.credits <= 0 && !isIDR {
+                // No credits — drop P-frame and request IDR for recovery
+                self.state = .waitingForIDR
+                self.encoder.forceIDR()
+                NSLog("[FrameDispatcher] no credits, dropping P-frame %llu, requesting IDR",
+                      self.frameCounter)
+                return
+            }
+
+            let videoPackets = self.packetizer.packetize(
                 sampleBuffer: retainedBuffer,
                 frameIndex: self.frameCounter,
                 poseTimestamp: poseTimestamp,
                 sequenceBase: UInt32(self.frameCounter * 100)
             )
 
-            for packet in packets {
-                let wireData = packet.serialize()
-                let ok = transport.sendPacketSync(
-                    type: .videoFrame,
-                    payload: wireData,
-                    channel: .video,
-                    priority: .normal
-                )
-                if !ok {
-                    self.state = .waitingForIDR
-                    self.encoder.forceIDR()
-                    NSLog("[FrameDispatcher] send failed at frame %llu, requesting IDR", self.frameCounter)
-                    break
-                }
+            // Build wire-ready packets (header + payload) for each fragment
+            let wirePackets = videoPackets.map { packet in
+                transport.buildPacket(type: .videoFrame, payload: packet.serialize())
             }
 
-            // Pace sends: sleep for roughly one frame interval so we don't
-            // flood the TCP buffer faster than the decoder can process.
-            // 72fps = ~13.9ms per frame
-            Thread.sleep(forTimeInterval: 0.010) // 10ms
+            // Spend a credit and send immediately. Multiple frames can be
+            // in-flight concurrently — TCP handles ordering, and the Quest
+            // decoder input queue (capacity 10) absorbs bursts.
+            self.credits -= 1
+
+            self.sendPacketsChained(wirePackets, transport: transport) { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    self.queue.async {
+                        self.state = .waitingForIDR
+                        self.encoder.forceIDR()
+                        NSLog("[FrameDispatcher] send failed at frame %llu: %@, requesting IDR",
+                              self.frameCounter, error.localizedDescription)
+                    }
+                }
+            }
         }
+    }
+
+    // MARK: - Send Pipeline
+
+    /// Send an array of wire-ready packets sequentially via completion chaining.
+    /// Each packet waits for the previous send's completion before proceeding.
+    /// TCP backpressure is applied naturally: if the kernel buffer is full,
+    /// the completion handler is delayed until space is available.
+    private func sendPacketsChained(_ packets: [Data], transport: TransportManager,
+                                    completion: @escaping (Error?) -> Void) {
+        var index = 0
+
+        func sendNext() {
+            guard index < packets.count else {
+                completion(nil)
+                return
+            }
+            let data = packets[index]
+            index += 1
+            transport.sendDirect(data) { error in
+                if let error {
+                    completion(error)
+                } else {
+                    sendNext()
+                }
+            }
+        }
+
+        sendNext()
     }
 
     // MARK: - Helpers
@@ -160,45 +201,5 @@ public final class FrameDispatcher: @unchecked Sendable {
         }
         let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool ?? false
         return !notSync
-    }
-}
-
-// Minimal atomic wrapper (avoid importing Atomics package)
-final class ManagedAtomic<T: FixedWidthInteger>: @unchecked Sendable {
-    private var _value: T
-    private let lock = os_unfair_lock_t.allocate(capacity: 1)
-
-    init(_ value: T) {
-        _value = value
-        lock.initialize(to: os_unfair_lock())
-    }
-
-    deinit { lock.deallocate() }
-
-    enum Ordering { case relaxed }
-
-    func load() -> T {
-        os_unfair_lock_lock(lock)
-        let result = _value
-        os_unfair_lock_unlock(lock)
-        return result
-    }
-
-    @discardableResult
-    func wrappingIncrementThenLoad(ordering: Ordering) -> T {
-        os_unfair_lock_lock(lock)
-        _value &+= 1
-        let result = _value
-        os_unfair_lock_unlock(lock)
-        return result
-    }
-
-    @discardableResult
-    func wrappingDecrementThenLoad(ordering: Ordering) -> T {
-        os_unfair_lock_lock(lock)
-        _value &-= 1
-        let result = _value
-        os_unfair_lock_unlock(lock)
-        return result
     }
 }

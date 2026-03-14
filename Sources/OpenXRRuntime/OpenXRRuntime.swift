@@ -12,10 +12,10 @@ import VideoEncoder
 import QuestTransport
 
 enum RuntimeDefaults {
-    static let eyeWidth = 912
-    static let eyeHeight = 1008
+    static let eyeWidth = 1280
+    static let eyeHeight = 1408
     static let refreshRate = 72
-    static let bitrateKbps = 20_000
+    static let bitrateKbps = 50_000
     static let supportedSwapchainFormats: [Int64] = [
         115, // MTLPixelFormat.rgba16Float
         81,  // MTLPixelFormat.bgra8Unorm_srgb
@@ -115,6 +115,13 @@ public final class OpenXRRuntimeEngine: @unchecked Sendable {
     // Metal graphics binding from Unity
     private(set) var metalCommandQueue: (any MTLCommandQueue)?
 
+    // Cached timebase for mach_absolute_time conversions
+    let timebaseInfo: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
+
     private init() {}
 
     func setMetalCommandQueue(_ queue: any MTLCommandQueue) {
@@ -184,6 +191,7 @@ final class OpenXRSession {
     var acquireSwapchainCallCount: UInt64 = 0
     var releaseSwapchainCallCount: UInt64 = 0
     var streamReady: Bool = false
+    var lastEncodeTime: UInt64 = 0  // mach_absolute_time of last encode
 
     // Underlying subsystems
     var trackingManager: TrackingManager?
@@ -426,6 +434,7 @@ extension OpenXRRuntimeEngine {
                     dispatcher.setTransport(currentTransport)
                     self.startTrackingReceiver(session: session, transport: currentTransport)
                     self.startVideoCommandReceiver(session: session, transport: currentTransport, dispatcher: dispatcher)
+                    self.startFrameAckReceiver(transport: currentTransport, dispatcher: dispatcher)
 
                     NSLog("[UnityVRDriver] Quest connected — streaming")
 
@@ -493,6 +502,25 @@ extension OpenXRRuntimeEngine {
                       header.type == .videoIDRRequest else { continue }
                 NSLog("[UnityVRDriver] Received IDR request from Quest")
                 dispatcher.handleIDRRequest()
+            }
+        }
+    }
+
+    /// Listen for frame acknowledgment packets (credit-based flow control).
+    private func startFrameAckReceiver(transport: TransportManager,
+                                        dispatcher: FrameDispatcher) {
+        let statsStream = transport.receiveChannel(.stats)
+        Task {
+            for await data in statsStream {
+                guard let header = QuestPacketHeader.deserialize(from: data),
+                      header.type == .frameStats else { continue }
+                let payloadStart = QuestPacketHeader.size
+                let payload = data.subdata(in: payloadStart..<data.count)
+                guard let ack = FrameAckPacket.deserialize(from: payload) else { continue }
+                dispatcher.receiveFrameAck(
+                    lastRenderedFrame: ack.lastRenderedFrame,
+                    availableCredits: ack.availableCredits
+                )
             }
         }
     }
@@ -621,6 +649,18 @@ extension OpenXRRuntimeEngine {
     func captureSubmittedFrame(sessionHandle: XrSession, submittedViews: [SubmittedProjectionView]) {
         guard let session = handles.resolve(sessionHandle, as: OpenXRSession.self) else { return }
         guard !submittedViews.isEmpty else { return }
+        // Don't burn GPU cycles on composition + encode when no Quest is connected
+        guard session.streamReady else { return }
+
+        // Pace encode to the Quest's refresh rate. If Unity runs faster than 72fps,
+        // skip frames to avoid flooding the decoder with frames it will just drop.
+        let now = mach_absolute_time()
+        let minIntervalTicks = UInt64(session.displayPeriodNanos) * UInt64(timebaseInfo.denom) / UInt64(timebaseInfo.numer)
+        if session.lastEncodeTime > 0 && (now - session.lastEncodeTime) < minIntervalTicks {
+            return
+        }
+        session.lastEncodeTime = now
+
         session.submittedFrameCount += 1
         encodeEyeTextures(submittedViews, session: session)
     }

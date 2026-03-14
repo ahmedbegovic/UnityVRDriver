@@ -65,7 +65,6 @@ private:
     };
 
     void input_loop();
-    void output_loop();
 
     AMediaCodec* codec_ = nullptr;
     ASurfaceTexture* surface_texture_ = nullptr;
@@ -87,9 +86,7 @@ private:
     static constexpr size_t MAX_QUEUE_SIZE = 10;
 
     std::thread input_thread_;
-    std::thread output_thread_;
     std::atomic<bool> running_{false};
-    std::atomic<uint32_t> pending_surface_frames_{0};
     std::atomic<uint64_t> decoded_frames_{0};
     std::atomic<uint64_t> dropped_frames_{0};
 

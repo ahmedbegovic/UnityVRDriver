@@ -106,6 +106,10 @@ public final class TCPServerTransport: @unchecked Sendable, TransportProtocol {
         listener = nil
         connectionState = .disconnected
 
+        bufferLock.lock()
+        readBuffer.removeAll()
+        bufferLock.unlock()
+
         continuationLock.lock()
         for (_, cont) in channelContinuations {
             cont.finish()
@@ -133,19 +137,16 @@ public final class TCPServerTransport: @unchecked Sendable, TransportProtocol {
     }
 
     /// Send data directly on the NWConnection without async/await.
-    /// Completion fires on a global queue (NOT the connection's queue)
-    /// to avoid deadlocking when the caller blocks with a semaphore.
-    private static let sendCompletionQueue = DispatchQueue(label: "tcp-send-completion", qos: .userInteractive)
-
+    /// Completion fires when the kernel has accepted the data into its TCP send buffer.
+    /// If the send buffer is full (receiver not draining), completion is delayed —
+    /// this is the natural TCP backpressure signal.
     public func sendDirect(_ data: Data, completion: @escaping (Error?) -> Void) {
         guard let conn = connection else {
             completion(TransportError.notConnected)
             return
         }
         conn.send(content: data, completion: .contentProcessed { error in
-            Self.sendCompletionQueue.async {
-                completion(error)
-            }
+            completion(error)
         })
     }
 

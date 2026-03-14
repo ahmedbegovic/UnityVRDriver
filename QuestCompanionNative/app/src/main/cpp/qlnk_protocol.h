@@ -86,6 +86,13 @@ struct HeadPosePayload {
 };
 static_assert(sizeof(HeadPosePayload) == HEAD_POSE_SIZE, "HeadPosePayload must be 72 bytes");
 
+struct FrameAckPayload {
+    uint64_t last_rendered_frame;
+    uint8_t  available_credits;
+};
+static constexpr int FRAME_ACK_SIZE = 9;
+static_assert(sizeof(FrameAckPayload) == FRAME_ACK_SIZE, "FrameAckPayload must be 9 bytes");
+
 struct TimeSyncPayload {
     uint64_t t1, t2, t3, t4;
 };

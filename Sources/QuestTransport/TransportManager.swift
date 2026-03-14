@@ -124,13 +124,8 @@ public final class TransportManager: @unchecked Sendable {
         throw TransportError.handshakeFailed
     }
 
-    /// Send a framed packet without async/await. Uses DispatchSemaphore for blocking.
-    /// Safe to call from any thread EXCEPT the NWConnection's dispatch queue.
-    public func sendPacketSync(type: PacketType, payload: Data,
-                               channel: TransportChannel = .control,
-                               priority: PacketPriority = .normal) -> Bool {
-        guard let transport = activeTransport else { return false }
-
+    /// Build a framed packet (header + payload) ready for sending.
+    public func buildPacket(type: PacketType, payload: Data) -> Data {
         let seq = lock.withLock {
             let s = sequenceNumber
             sequenceNumber &+= 1
@@ -145,23 +140,17 @@ public final class TransportManager: @unchecked Sendable {
 
         var packet = header.serialize()
         packet.append(payload)
+        return packet
+    }
 
-        let sem = DispatchSemaphore(value: 0)
-        var success = true
-
-        // NWConnection.send is thread-safe
-        if let tcp = transport as? TCPServerTransport {
-            tcp.sendDirect(packet) { error in
-                if error != nil { success = false }
-                sem.signal()
-            }
-            sem.wait()
-        } else {
-            // Fallback for other transports
-            success = false
+    /// Send raw data directly on the TCP transport with a completion callback.
+    /// Does not block. Completion fires when the kernel has accepted the data.
+    public func sendDirect(_ data: Data, completion: @escaping (Error?) -> Void) {
+        guard let tcp = activeTransport as? TCPServerTransport else {
+            completion(TransportError.notConnected)
+            return
         }
-
-        return success
+        tcp.sendDirect(data, completion: completion)
     }
 
     public func disconnect() async {

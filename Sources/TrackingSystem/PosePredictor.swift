@@ -14,7 +14,7 @@ public final class PosePredictor: @unchecked Sendable {
     private var writeIndex: Int = 0
     private var count: Int = 0
     private let capacity: Int
-    private let lock = os_unfair_lock_s()
+    private let lock: os_unfair_lock_t
 
     /// Default maximum prediction horizon (overridden by dynamic estimation).
     private static let defaultMaxPredictionSeconds: Float = 0.030 // 30ms
@@ -43,6 +43,12 @@ public final class PosePredictor: @unchecked Sendable {
     public init(capacity: Int = 10) {
         self.capacity = capacity
         self.ringBuffer = Array(repeating: .identity, count: capacity)
+        self.lock = os_unfair_lock_t.allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        lock.deallocate()
     }
 
     /// Update the maximum prediction horizon dynamically based on measured pipeline latency.
@@ -163,9 +169,8 @@ public final class PosePredictor: @unchecked Sendable {
     // MARK: - Lock helpers
 
     private func withLock<T>(_ body: () -> T) -> T {
-        var lock = self.lock
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
         return body()
     }
 }

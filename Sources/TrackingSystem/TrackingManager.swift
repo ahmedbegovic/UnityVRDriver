@@ -12,9 +12,16 @@ public final class TrackingManager: @unchecked Sendable {
     private var latestHeadPose: HeadPose = .identity
     private var leftController: ControllerState?
     private var rightController: ControllerState?
-    private let lock = os_unfair_lock_s()
+    private let lock: os_unfair_lock_t
 
-    public init() {}
+    public init() {
+        lock = os_unfair_lock_t.allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        lock.deallocate()
+    }
 
     // MARK: - Packet Processing
 
@@ -97,9 +104,8 @@ public final class TrackingManager: @unchecked Sendable {
     // MARK: - Lock Helper
 
     private func withLock<T>(_ body: () -> T) -> T {
-        var lock = self.lock
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
         return body()
     }
 }

@@ -131,6 +131,13 @@ void QLNKClient::request_idr() {
     LOGD("Requested IDR");
 }
 
+void QLNKClient::send_frame_ack(uint64_t last_rendered_frame, uint8_t available_credits) {
+    qlnk::FrameAckPayload ack{};
+    ack.last_rendered_frame = last_rendered_frame;
+    ack.available_credits = available_credits;
+    send_packet(qlnk::TYPE_FRAME_STATS, &ack, sizeof(ack));
+}
+
 void QLNKClient::send_packet(qlnk::PacketType type, const void* payload, uint32_t payload_len) {
     if (sockfd_ < 0) return;
 

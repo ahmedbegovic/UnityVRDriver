@@ -111,9 +111,6 @@ bool VideoDecoder::init(JavaVM* vm, uint32_t width, uint32_t height, int codec_t
     // Start input thread (feeds NAL units to decoder)
     input_thread_ = std::thread(&VideoDecoder::input_loop, this);
 
-    // Start output thread (releases decoded frames to surface)
-    output_thread_ = std::thread(&VideoDecoder::output_loop, this);
-
     LOGI("VideoDecoder: started");
     return true;
 }
@@ -133,7 +130,6 @@ void VideoDecoder::stop() {
     }
 
     if (input_thread_.joinable()) input_thread_.join();
-    if (output_thread_.joinable()) output_thread_.join();
 
     if (codec_) {
         AMediaCodec_stop(codec_);
@@ -198,26 +194,58 @@ void VideoDecoder::queue_nal(const uint8_t* data, size_t len,
 }
 
 bool VideoDecoder::update_texture() {
-    if (!surface_texture_) {
+    if (!surface_texture_ || !codec_) {
         return false;
     }
 
-    uint32_t pending = pending_surface_frames_.exchange(0);
-    if (pending == 0) {
-        return false;
+    // Drain all available output buffers on the GL thread.
+    // Release at most one to the SurfaceTexture (the latest), and return
+    // all others to the codec pool without rendering. This enforces the
+    // invariant: never more than one outstanding surface frame between
+    // releaseOutputBuffer(render=true) and updateTexImage().
+    AMediaCodecBufferInfo info;
+    ssize_t latest_index = -1;
+    int drained = 0;
+
+    for (;;) {
+        ssize_t idx = AMediaCodec_dequeueOutputBuffer(codec_, &info, 0);
+        if (idx >= 0) {
+            if (latest_index >= 0) {
+                // Return the previously held buffer without rendering
+                AMediaCodec_releaseOutputBuffer(codec_, latest_index, false);
+                drained++;
+            }
+            latest_index = idx;
+        } else if (idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+            AMediaFormat* new_format = AMediaCodec_getOutputFormat(codec_);
+            if (new_format) {
+                LOGI("VideoDecoder: output format changed");
+                AMediaFormat_delete(new_format);
+            }
+        } else {
+            // No more buffers available (TRY_AGAIN_LATER or error)
+            break;
+        }
     }
 
-    // A single updateTexImage() call jumps to the most recent frame,
-    // skipping any intermediate frames. Calling it in a loop wastes
-    // frame budget and can amplify stalls when the client is behind.
+    if (latest_index < 0) {
+        return false; // No decoded frames ready
+    }
+
+    // Release the latest frame to the SurfaceTexture and immediately consume it.
+    // Both calls happen on the GL thread, so the BufferQueue never accumulates.
+    AMediaCodec_releaseOutputBuffer(codec_, latest_index, true);
     int result = ASurfaceTexture_updateTexImage(surface_texture_);
     if (result != 0) {
-        LOGW("VideoDecoder: updateTexImage failed: %d (pending=%u)", result, pending);
+        LOGW("VideoDecoder: updateTexImage failed: %d", result);
         return false;
     }
 
-    if (pending > 1 && (decoded_frames_.load() <= 10 || decoded_frames_.load() % 300 == 0)) {
-        LOGI("VideoDecoder: skipped %u stale surface frames", pending - 1);
+    uint64_t count = decoded_frames_.fetch_add(1) + 1;
+
+    if (drained > 0 && (count <= 10 || count % 300 == 0)) {
+        LOGI("VideoDecoder: skipped %d stale frames, rendered frame %llu",
+             drained, (unsigned long long)count);
     }
 
     return true;
@@ -299,37 +327,3 @@ void VideoDecoder::input_loop() {
     LOGD("VideoDecoder: input loop ended");
 }
 
-void VideoDecoder::output_loop() {
-    LOGD("VideoDecoder: output loop started");
-
-    AMediaCodecBufferInfo info;
-
-    while (running_.load()) {
-        ssize_t output_index = AMediaCodec_dequeueOutputBuffer(codec_, &info, 10000);
-
-        if (output_index >= 0) {
-            // Wait until the render thread has consumed the previous frame
-            // via updateTexImage() before pushing a new one. Without this,
-            // the SurfaceTexture BufferQueue fills up (~4 slots) and
-            // releaseOutputBuffer blocks, which stalls the entire decoder.
-            while (pending_surface_frames_.load() >= 2 && running_.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-
-            if (!running_.load()) break;
-
-            AMediaCodec_releaseOutputBuffer(codec_, output_index, true);
-            uint64_t count = decoded_frames_.fetch_add(1) + 1;
-            pending_surface_frames_.fetch_add(1);
-        } else if (output_index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-            AMediaFormat* new_format = AMediaCodec_getOutputFormat(codec_);
-            if (new_format) {
-                LOGI("VideoDecoder: output format changed");
-                AMediaFormat_delete(new_format);
-            }
-        }
-        // AMEDIACODEC_INFO_TRY_AGAIN_LATER — just loop
-    }
-
-    LOGD("VideoDecoder: output loop ended");
-}

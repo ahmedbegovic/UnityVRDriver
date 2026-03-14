@@ -222,6 +222,40 @@ public struct VideoFramePacket: Sendable {
     }
 }
 
+// MARK: - Frame Acknowledgment
+
+/// Sent by Quest after rendering a decoded frame.
+/// Carries credit-based flow control: the Mac should only send
+/// as many frames as `availableCredits` allows.
+public struct FrameAckPacket: Sendable {
+    public let lastRenderedFrame: UInt64
+    public let availableCredits: UInt8
+
+    public static let serializedSize = 9
+
+    public init(lastRenderedFrame: UInt64, availableCredits: UInt8) {
+        self.lastRenderedFrame = lastRenderedFrame
+        self.availableCredits = availableCredits
+    }
+
+    public func serialize() -> Data {
+        var data = Data(capacity: Self.serializedSize)
+        withUnsafeBytes(of: lastRenderedFrame.littleEndian) { data.append(contentsOf: $0) }
+        data.append(availableCredits)
+        return data
+    }
+
+    public static func deserialize(from data: Data) -> FrameAckPacket? {
+        guard data.count >= serializedSize else { return nil }
+        return data.withUnsafeBytes { buf in
+            FrameAckPacket(
+                lastRenderedFrame: buf.loadUnaligned(fromByteOffset: 0, as: UInt64.self).littleEndian,
+                availableCredits: buf.loadUnaligned(fromByteOffset: 8, as: UInt8.self)
+            )
+        }
+    }
+}
+
 // MARK: - Time Sync
 
 public struct TimeSyncPacket: Sendable {
