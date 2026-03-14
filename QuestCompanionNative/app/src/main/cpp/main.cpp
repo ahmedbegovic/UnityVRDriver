@@ -58,7 +58,10 @@ static void connect_to_mac(AppState* state) {
         callbacks.on_video_frame = [state](uint64_t frame_index, uint64_t encoded_timestamp_ns, bool is_idr,
                                            const uint8_t* nal_data, size_t nal_len) {
             if (!state->decoder_ready.load()) return;
-            int64_t ts = static_cast<int64_t>(encoded_timestamp_ns / 1000);
+            // Use frame_index as presentation timestamp (in microseconds).
+            // encoded_timestamp_ns can be 0 when no Quest tracking is connected,
+            // and MediaCodec stalls on duplicate timestamps.
+            int64_t ts = static_cast<int64_t>(frame_index) * 13889; // ~72fps in microseconds
             state->decoder.queue_nal(nal_data, nal_len, is_idr, ts);
         };
 
@@ -217,6 +220,19 @@ void android_main(struct android_app* app) {
         if (state.connected.load() && !state.decoder_ready.load()) {
             LOGI("Initializing decoder: %dx%d, codec=%d",
                  state.config.width, state.config.height, state.config.codec);
+
+            // Wire IDR request callback so decoder drops trigger keyframe recovery
+            state.decoder.set_idr_request_callback([&state]() {
+                std::shared_ptr<QLNKClient> client;
+                {
+                    std::lock_guard<std::mutex> lock(state.client_mutex);
+                    client = state.client;
+                }
+                if (client && client->is_connected()) {
+                    client->request_idr();
+                }
+            });
+
             if (state.decoder.init(state.jvm, state.config.width, state.config.height,
                                     state.config.codec)) {
                 state.decoder_ready.store(true);

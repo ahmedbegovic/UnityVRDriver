@@ -39,13 +39,15 @@ bool VideoDecoder::init(JavaVM* vm, uint32_t width, uint32_t height, int codec_t
         return false;
     }
 
-    // new SurfaceTexture(texId)
+    // new SurfaceTexture(texId) — use single-arg constructor for
+    // maximum compatibility with Quest's Android fork.
     jclass stClass = env->FindClass("android/graphics/SurfaceTexture");
     jmethodID stCtor = env->GetMethodID(stClass, "<init>", "(I)V");
     jobject stLocal = env->NewObject(stClass, stCtor, (jint)oes_texture_);
     surface_texture_jni_ = env->NewGlobalRef(stLocal);
     env->DeleteLocalRef(stLocal);
     env->DeleteLocalRef(stClass);
+    LOGI("VideoDecoder: SurfaceTexture created");
 
     // Wrap JNI SurfaceTexture with NDK ASurfaceTexture
     surface_texture_ = ASurfaceTexture_fromSurfaceTexture(env, surface_texture_jni_);
@@ -81,6 +83,9 @@ bool VideoDecoder::init(JavaVM* vm, uint32_t width, uint32_t height, int codec_t
     // "low-latency" key — use string literal to avoid API 30 symbol requirement
     AMediaFormat_setInt32(format, "low-latency", 1);
     AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_PRIORITY, 0); // Realtime
+    // Request larger input buffers so IDR frames are less likely to be rejected.
+    // Default codec buffers can be too small for high-bitrate keyframes.
+    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 1024 * 1024); // 1 MB
 
     media_status_t status = AMediaCodec_configure(codec_, format, native_window_,
                                                    nullptr, 0);
@@ -178,7 +183,9 @@ void VideoDecoder::queue_nal(const uint8_t* data, size_t len,
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (nal_queue_.size() >= MAX_QUEUE_SIZE) {
         dropped_frames_.fetch_add(1);
-        LOGW("VideoDecoder: NAL queue full, dropping frame");
+        // Don't request IDR here — when the queue is full it means the decoder
+        // is behind, and a large IDR frame will only make things worse.
+        // Just drop and let the decoder catch up.
         return;
     }
 
@@ -200,21 +207,20 @@ bool VideoDecoder::update_texture() {
         return false;
     }
 
-    bool updated = false;
-    for (uint32_t i = 0; i < pending; ++i) {
-        int result = ASurfaceTexture_updateTexImage(surface_texture_);
-        if (result != 0) {
-            LOGW("VideoDecoder: updateTexImage failed: %d (pending=%u)", result, pending);
-            return updated;
-        }
-        updated = true;
+    // A single updateTexImage() call jumps to the most recent frame,
+    // skipping any intermediate frames. Calling it in a loop wastes
+    // frame budget and can amplify stalls when the client is behind.
+    int result = ASurfaceTexture_updateTexImage(surface_texture_);
+    if (result != 0) {
+        LOGW("VideoDecoder: updateTexImage failed: %d (pending=%u)", result, pending);
+        return false;
     }
 
     if (pending > 1 && (decoded_frames_.load() <= 10 || decoded_frames_.load() % 300 == 0)) {
-        LOGI("VideoDecoder: drained %u pending surface frames", pending);
+        LOGI("VideoDecoder: skipped %u stale surface frames", pending - 1);
     }
 
-    return updated;
+    return true;
 }
 
 void VideoDecoder::input_loop() {
@@ -234,25 +240,59 @@ void VideoDecoder::input_loop() {
         // Sentinel to stop
         if (nal.timestamp_us < 0) break;
 
-        ssize_t input_index = AMediaCodec_dequeueInputBuffer(codec_, 10000); // 10ms
-        if (input_index >= 0) {
+        // Wait for an input buffer with generous timeout.
+        // Don't drop frames just because the decoder is transiently busy —
+        // that creates a vicious cycle of IDR requests and queue overflow.
+        ssize_t input_index = -1;
+        for (int attempt = 0; attempt < 10 && running_.load(); ++attempt) {
+            input_index = AMediaCodec_dequeueInputBuffer(codec_, 50000); // 50ms
+            if (input_index >= 0) break;
+        }
+
+        if (input_index < 0) {
+            // Decoder truly stuck after 500ms of retries — drop and request IDR
+            dropped_frames_.fetch_add(1);
+            if (!idr_requested_.exchange(true)) {
+                if (idr_request_cb_) {
+                    idr_request_cb_();
+                    LOGI("VideoDecoder: requested IDR after 500ms decoder stall");
+                }
+            }
+            continue;
+        }
+
+        {
             size_t buf_size = 0;
             uint8_t* buf = AMediaCodec_getInputBuffer(codec_, input_index, &buf_size);
             if (!buf) continue;
 
-            size_t copy_size = std::min(nal.data.size(), buf_size);
-            memcpy(buf, nal.data.data(), copy_size);
+            // Reject oversized access units — truncated NALs corrupt the
+            // decoder state and can freeze MediaCodec on large IDR frames.
+            if (nal.data.size() > buf_size) {
+                LOGW("VideoDecoder: NAL too large (%zu > %zu), rejecting",
+                     nal.data.size(), buf_size);
+                dropped_frames_.fetch_add(1);
+                AMediaCodec_queueInputBuffer(codec_, input_index, 0, 0,
+                                              nal.timestamp_us, 0);
+                if (!idr_requested_.exchange(true)) {
+                    if (idr_request_cb_) {
+                        idr_request_cb_();
+                        LOGI("VideoDecoder: requested IDR after oversized NAL");
+                    }
+                }
+                continue;
+            }
+
+            memcpy(buf, nal.data.data(), nal.data.size());
 
             uint32_t flags = 0;
             if (nal.is_idr) {
                 flags |= 1; // BUFFER_FLAG_KEY_FRAME (sync frame)
+                idr_requested_.store(false);
             }
 
             AMediaCodec_queueInputBuffer(codec_, input_index, 0,
-                                          copy_size, nal.timestamp_us, flags);
-        } else {
-            // Decoder busy — drop this NAL
-            dropped_frames_.fetch_add(1);
+                                          nal.data.size(), nal.timestamp_us, flags);
         }
     }
 
@@ -268,9 +308,18 @@ void VideoDecoder::output_loop() {
         ssize_t output_index = AMediaCodec_dequeueOutputBuffer(codec_, &info, 10000);
 
         if (output_index >= 0) {
-            // Release to surface for display (render=true)
+            // Wait until the render thread has consumed the previous frame
+            // via updateTexImage() before pushing a new one. Without this,
+            // the SurfaceTexture BufferQueue fills up (~4 slots) and
+            // releaseOutputBuffer blocks, which stalls the entire decoder.
+            while (pending_surface_frames_.load() >= 2 && running_.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            if (!running_.load()) break;
+
             AMediaCodec_releaseOutputBuffer(codec_, output_index, true);
-            decoded_frames_.fetch_add(1);
+            uint64_t count = decoded_frames_.fetch_add(1) + 1;
             pending_surface_frames_.fetch_add(1);
         } else if (output_index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
             AMediaFormat* new_format = AMediaCodec_getOutputFormat(codec_);

@@ -49,6 +49,10 @@ public final class VRSession: @unchecked Sendable {
     private var renderErrors: UInt64 = 0
     private var isStreaming = false
 
+    // Backpressure: track the in-flight legacy frame send so the render loop
+    // doesn't outrun transport. The next frame send waits for this to complete.
+    private var legacySendTask: Task<Void, Never>?
+
     // Pipeline latency estimate (updated dynamically from LatencyTracker)
     private var estimatedPipelineLatencyNanos: UInt64 = 15_000_000 // 15ms initial
 
@@ -406,6 +410,7 @@ public final class VRSession: @unchecked Sendable {
                 )
             } catch {
                 renderErrors += 1
+                bitrateController.reportFrameDropped()
                 if renderErrors <= 5 || renderErrors % 100 == 0 {
                     logger.warning("Frame \(currentFrame) render failed (\(self.renderErrors) total): \(error.localizedDescription)")
                 }
@@ -494,12 +499,15 @@ public final class VRSession: @unchecked Sendable {
         // Send shards via UDP stream socket
         guard let manager = connectionManager else { return }
 
+        let sendStart = mach_absolute_time()
         for shard in shards {
             manager.sendStreamData(shard)
         }
+        let sendElapsed = mach_absolute_time() - sendStart
+        let sendRTT = Double(machToNanos(sendElapsed)) / 1_000_000_000.0
 
         latencyTracker.recordSendTime(frameIndex: currentFrame)
-        bitrateController.reportFrameDelivered(rtt: Double(estimatedPipelineLatencyNanos) / 1_000_000_000.0)
+        bitrateController.reportFrameDelivered(rtt: sendRTT)
         errorRecovery.reportSuccess()
     }
 
@@ -547,7 +555,16 @@ public final class VRSession: @unchecked Sendable {
             logger.warning("Frame \(currentFrame): packetizer returned 0 packets")
         }
 
-        Task {
+        // Serialize frame sends: wait for the previous frame's send to finish
+        // before starting this one. This applies transport backpressure —
+        // if the link or decoder can't keep up, the render loop slows down
+        // instead of building unbounded latency in an async task queue.
+        let previousSend = legacySendTask
+        legacySendTask = Task {
+            // Wait for previous frame to finish sending
+            await previousSend?.value
+
+            let sendStart = mach_absolute_time()
             for packet in packets {
                 let wireData = packet.serialize()
                 do {
@@ -576,9 +593,11 @@ public final class VRSession: @unchecked Sendable {
                     }
                 }
             }
+            let sendElapsed = mach_absolute_time() - sendStart
+            let sendRTT = Double(self.machToNanos(sendElapsed)) / 1_000_000_000.0
             self.framesSent += 1
             latencyTracker.recordSendTime(frameIndex: currentFrame)
-            bitrateController.reportFrameDelivered(rtt: Double(estimatedPipelineLatencyNanos) / 1_000_000_000.0)
+            bitrateController.reportFrameDelivered(rtt: sendRTT)
             errorRecovery.reportSuccess()
         }
     }

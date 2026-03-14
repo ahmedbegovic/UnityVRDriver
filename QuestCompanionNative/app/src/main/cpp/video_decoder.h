@@ -16,6 +16,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <queue>
@@ -24,8 +25,14 @@
 
 class VideoDecoder {
 public:
+    /// Callback invoked when decoder drops frames and needs a fresh keyframe.
+    using IDRRequestCallback = std::function<void()>;
+
     VideoDecoder();
     ~VideoDecoder();
+
+    /// Set callback for requesting IDR frames from the encoder.
+    void set_idr_request_callback(IDRRequestCallback cb) { idr_request_cb_ = std::move(cb); }
 
     /// Initialize the decoder. Must be called from the GL thread.
     /// vm: JavaVM pointer for JNI SurfaceTexture creation
@@ -77,7 +84,7 @@ private:
     std::queue<NALUnit> nal_queue_;
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
-    static constexpr size_t MAX_QUEUE_SIZE = 60;
+    static constexpr size_t MAX_QUEUE_SIZE = 10;
 
     std::thread input_thread_;
     std::thread output_thread_;
@@ -85,4 +92,8 @@ private:
     std::atomic<uint32_t> pending_surface_frames_{0};
     std::atomic<uint64_t> decoded_frames_{0};
     std::atomic<uint64_t> dropped_frames_{0};
+
+    // IDR recovery
+    IDRRequestCallback idr_request_cb_;
+    std::atomic<bool> idr_requested_{false};
 };

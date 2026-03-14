@@ -90,7 +90,7 @@ public final class VideoEncoderSession: @unchecked Sendable {
         // Low-latency VR streaming configuration
         setProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         setProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        setProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 300 as CFNumber)
+        setProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 90 as CFNumber)
         setProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: Double(config.frameRate) as CFNumber)
         setProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: config.bitrate as CFNumber)
 

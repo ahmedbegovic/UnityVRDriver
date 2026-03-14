@@ -12,10 +12,10 @@ import VideoEncoder
 import QuestTransport
 
 enum RuntimeDefaults {
-    static let eyeWidth = 1440
-    static let eyeHeight = 1584
+    static let eyeWidth = 912
+    static let eyeHeight = 1008
     static let refreshRate = 72
-    static let bitrateKbps = 60_000
+    static let bitrateKbps = 20_000
     static let supportedSwapchainFormats: [Int64] = [
         115, // MTLPixelFormat.rgba16Float
         81,  // MTLPixelFormat.bgra8Unorm_srgb
@@ -199,6 +199,7 @@ final class OpenXRSession {
     var framePacketizer: FramePacketizer?
     var transportManager: TransportManager?
     var compositorContext: CIContext?
+    var frameDispatcher: FrameDispatcher?
 
     // Attached action sets
     var attachedActionSets: [UInt64] = []
@@ -377,80 +378,79 @@ extension OpenXRRuntimeEngine {
         let encoder = VideoEncoderSession(config: RuntimeDefaults.encoderConfiguration)
         session.videoEncoder = encoder
 
+        // Configure encoder synchronously during session creation so it's
+        // ready before the render loop starts calling encode(). Configuring
+        // it later from an async Task deadlocks with encode() calls on the
+        // GfxThread (both go through VideoToolbox XPC).
+        do {
+            try encoder.configure()
+            try session.renderer?.configure(
+                eyeWidth: RuntimeDefaults.eyeWidth,
+                eyeHeight: RuntimeDefaults.eyeHeight
+            )
+        } catch {
+            logger.error("Encoder/renderer configure failed: \(error.localizedDescription)")
+            return (XR_ERROR_RUNTIME_FAILURE, XR_NULL_HANDLE)
+        }
+
         // ADB-reversed TCP can carry large payloads, so avoid fragment reassembly
         // on the Quest companion app until that path is proven stable.
         let packetizer = FramePacketizer(maxPayloadSize: 512 * 1024)
         session.framePacketizer = packetizer
 
-        // Wire encoder output → packetize → send via transport
-        var frameCounter: UInt64 = 0
-        encoder.onEncodedFrame = { [weak session] sampleBuffer, presentationTime in
-            guard let session = session,
-                  let packetizer = session.framePacketizer,
-                  let transport = session.transportManager else { return }
+        // Frame dispatcher: handles IDR gating, backpressure, and sending
+        // on a dedicated GCD serial queue. No async/await in the hot path.
+        let dispatcher = FrameDispatcher(encoder: encoder, packetizer: packetizer)
+        session.frameDispatcher = dispatcher
 
-            frameCounter += 1
-            session.encodedFrameCount = frameCounter
-            if frameCounter <= 5 || frameCounter.isMultiple(of: 300) {
-                self.logger.info("Encoded frame ready: frameIndex=\(frameCounter), pts=\(presentationTime.seconds, format: .fixed(precision: 3))")
-            }
+        encoder.onEncodedFrame = { [weak session, weak dispatcher] sampleBuffer, presentationTime in
+            guard let session, let dispatcher else { return }
+            session.encodedFrameCount += 1
             let poseTimestamp = session.trackingManager?.currentHeadPose.timestamp ?? 0
-            let packets = packetizer.packetize(
-                sampleBuffer: sampleBuffer,
-                frameIndex: frameCounter,
-                poseTimestamp: poseTimestamp,
-                sequenceBase: UInt32(frameCounter * 100)
-            )
-
-            if packets.isEmpty {
-                self.logger.warning("Packetizer returned 0 packets for frame \(frameCounter)")
-            } else if frameCounter <= 5 || frameCounter.isMultiple(of: 300) {
-                self.logger.info("Packetized frame \(frameCounter) into \(packets.count) packets")
-            }
-
-            Task {
-                for packet in packets {
-                    let wireData = packet.serialize()
-                    do {
-                        try await transport.sendPacket(
-                            type: .videoFrame,
-                            payload: wireData,
-                            channel: .video,
-                            priority: .normal
-                        )
-                    } catch {
-                        // Transport error — request IDR on next opportunity
-                        encoder.forceIDR()
-                    }
-                }
-            }
+            dispatcher.dispatch(sampleBuffer: sampleBuffer, poseTimestamp: poseTimestamp)
         }
 
-        // Start TCP server listening for Quest connection in background
+        // Connection loop: listen → handshake → stream → reconnect on failure
         Task {
-            do {
-                self.logger.info("Starting TCP server for Quest connection...")
-                try await transport.listenForConnection()
-                try await transport.performHandshake()
-                _ = try await transport.negotiate(config: streamConfig)
+            while true {
+                let currentTransport = TransportManager()
+                session.transportManager = currentTransport
 
-                // Configure video encoder with transport-negotiated settings
-                try encoder.configure()
+                do {
+                    NSLog("[UnityVRDriver] Waiting for Quest connection on TCP:9944...")
+                    try await currentTransport.listenForConnection()
+                    try await currentTransport.performHandshake()
+                    _ = try await currentTransport.negotiate(config: streamConfig)
 
-                // Configure renderer for the connected Quest's resolution
-                try session.renderer?.configure(
-                    eyeWidth: Int(streamConfig.width) / 2,
-                    eyeHeight: Int(streamConfig.height)
-                )
+                    session.streamReady = true
+                    dispatcher.setTransport(currentTransport)
+                    self.startTrackingReceiver(session: session, transport: currentTransport)
+                    self.startVideoCommandReceiver(session: session, transport: currentTransport, dispatcher: dispatcher)
 
-                session.streamReady = true
-                // Start receiving tracking data from Quest
-                self.startTrackingReceiver(session: session, transport: transport)
+                    NSLog("[UnityVRDriver] Quest connected — streaming")
 
-                self.logger.info("Quest connected — streaming pipeline ready")
-            } catch {
+                    // Poll for connection health
+                    while session.streamReady {
+                        try await Task.sleep(nanoseconds: 500_000_000)
+                        let state = currentTransport.connectionState
+                        if case .disconnected = state {
+                            session.streamReady = false
+                            NSLog("[UnityVRDriver] Health poll: transport disconnected")
+                        } else if case .error(let msg) = state {
+                            session.streamReady = false
+                            NSLog("[UnityVRDriver] Health poll: transport error: %@", msg)
+                        }
+                    }
+                } catch {
+                    NSLog("[UnityVRDriver] Transport error: %@", error.localizedDescription)
+                }
+
                 session.streamReady = false
-                self.logger.error("Transport setup failed: \(error.localizedDescription)")
+                dispatcher.clearTransport()
+                session.transportManager = nil
+                await currentTransport.disconnect()
+                NSLog("[UnityVRDriver] Quest disconnected, will retry in 2s...")
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }
 
@@ -478,6 +478,21 @@ extension OpenXRRuntimeEngine {
                 let payloadStart = QuestPacketHeader.size
                 let payload = data.subdata(in: payloadStart..<data.count)
                 session.trackingManager?.processTrackingData(payload, packetType: header.type.rawValue)
+            }
+        }
+    }
+
+    /// Listen for IDR request packets from the Quest's decoder.
+    private func startVideoCommandReceiver(session: OpenXRSession,
+                                            transport: TransportManager,
+                                            dispatcher: FrameDispatcher) {
+        let videoStream = transport.receiveChannel(.video)
+        Task {
+            for await data in videoStream {
+                guard let header = QuestPacketHeader.deserialize(from: data),
+                      header.type == .videoIDRRequest else { continue }
+                NSLog("[UnityVRDriver] Received IDR request from Quest")
+                dispatcher.handleIDRRequest()
             }
         }
     }
@@ -606,11 +621,7 @@ extension OpenXRRuntimeEngine {
     func captureSubmittedFrame(sessionHandle: XrSession, submittedViews: [SubmittedProjectionView]) {
         guard let session = handles.resolve(sessionHandle, as: OpenXRSession.self) else { return }
         guard !submittedViews.isEmpty else { return }
-        guard session.streamReady else { return }
         session.submittedFrameCount += 1
-        if session.submittedFrameCount <= 5 || session.submittedFrameCount.isMultiple(of: 300) {
-            logger.info("Capturing submitted frame \(session.submittedFrameCount) with \(submittedViews.count) views")
-        }
         encodeEyeTextures(submittedViews, session: session)
     }
 
