@@ -191,12 +191,30 @@ void VideoDecoder::queue_nal(const uint8_t* data, size_t len,
 }
 
 bool VideoDecoder::update_texture() {
-    if (!surface_texture_ || !new_frame_available_.exchange(false)) {
+    if (!surface_texture_) {
         return false;
     }
 
-    int result = ASurfaceTexture_updateTexImage(surface_texture_);
-    return result == 0;
+    uint32_t pending = pending_surface_frames_.exchange(0);
+    if (pending == 0) {
+        return false;
+    }
+
+    bool updated = false;
+    for (uint32_t i = 0; i < pending; ++i) {
+        int result = ASurfaceTexture_updateTexImage(surface_texture_);
+        if (result != 0) {
+            LOGW("VideoDecoder: updateTexImage failed: %d (pending=%u)", result, pending);
+            return updated;
+        }
+        updated = true;
+    }
+
+    if (pending > 1 && (decoded_frames_.load() <= 10 || decoded_frames_.load() % 300 == 0)) {
+        LOGI("VideoDecoder: drained %u pending surface frames", pending);
+    }
+
+    return updated;
 }
 
 void VideoDecoder::input_loop() {
@@ -253,7 +271,7 @@ void VideoDecoder::output_loop() {
             // Release to surface for display (render=true)
             AMediaCodec_releaseOutputBuffer(codec_, output_index, true);
             decoded_frames_.fetch_add(1);
-            new_frame_available_.store(true);
+            pending_surface_frames_.fetch_add(1);
         } else if (output_index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
             AMediaFormat* new_format = AMediaCodec_getOutputFormat(codec_);
             if (new_format) {

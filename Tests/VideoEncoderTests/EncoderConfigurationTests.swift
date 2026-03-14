@@ -5,10 +5,10 @@ final class EncoderConfigurationTests: XCTestCase {
 
     func testDefaultConfiguration() {
         let config = EncoderConfiguration()
-        XCTAssertEqual(config.width, 4128)
-        XCTAssertEqual(config.height, 2208)
-        XCTAssertEqual(config.frameRate, 90)
-        XCTAssertEqual(config.eyeWidth, 2064)
+        XCTAssertEqual(config.width, 2880)
+        XCTAssertEqual(config.height, 1584)
+        XCTAssertEqual(config.frameRate, 72)
+        XCTAssertEqual(config.eyeWidth, 1440)
     }
 
     func testUSBConfiguration() {

@@ -10,6 +10,9 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <memory>
+#include <mutex>
+#include <condition_variable>
 
 #include "log.h"
 #include "openxr_session.h"
@@ -20,14 +23,21 @@
 
 struct AppState {
     OpenXRSession xr;
-    QLNKClient* client = nullptr;
+    std::shared_ptr<QLNKClient> client;
+    std::mutex client_mutex;
     VideoDecoder decoder;
     VideoRenderer renderer;
 
     JavaVM* jvm = nullptr;
     std::atomic<bool> connected{false};
     std::atomic<bool> decoder_ready{false};
+    std::atomic<bool> decoder_reset_requested{false};
     std::atomic<bool> should_quit{false};
+
+    std::mutex tracking_mutex;
+    std::condition_variable tracking_cv;
+    bool tracking_pose_pending = false;
+    qlnk::HeadPosePayload pending_tracking_pose{};
 
     // Connection config received from Mac
     qlnk::ConfigPayload config{};
@@ -35,38 +45,103 @@ struct AppState {
 
 static void connect_to_mac(AppState* state) {
     LOGI("Connecting to Mac...");
-
-    QLNKClient::Callbacks callbacks;
-
-    callbacks.on_connected = [state](const qlnk::ConfigPayload& config) {
-        LOGI("Connected to Mac: %dx%d @ %dHz", config.width, config.height,
-             config.refresh_rate);
-        state->config = config;
-        state->connected.store(true);
-    };
-
-    callbacks.on_video_frame = [state](uint64_t frame_index, bool is_idr,
-                                       const uint8_t* nal_data, size_t nal_len) {
-        if (!state->decoder_ready.load()) return;
-        int64_t ts = static_cast<int64_t>(frame_index);
-        state->decoder.queue_nal(nal_data, nal_len, is_idr, ts);
-    };
-
-    callbacks.on_disconnected = [state](const char* reason) {
-        LOGI("Disconnected: %s", reason);
-        state->connected.store(false);
-        state->decoder_ready.store(false);
-    };
-
-    state->client = new QLNKClient(std::move(callbacks));
-
-    // Retry connection loop
     while (!state->should_quit.load()) {
-        if (state->client->connect("127.0.0.1", qlnk::DEFAULT_PORT)) {
-            break;
+        QLNKClient::Callbacks callbacks;
+
+        callbacks.on_connected = [state](const qlnk::ConfigPayload& config) {
+            LOGI("Connected to Mac: %dx%d @ %dHz", config.width, config.height,
+                 config.refresh_rate);
+            state->config = config;
+            state->connected.store(true);
+        };
+
+        callbacks.on_video_frame = [state](uint64_t frame_index, uint64_t encoded_timestamp_ns, bool is_idr,
+                                           const uint8_t* nal_data, size_t nal_len) {
+            if (!state->decoder_ready.load()) return;
+            int64_t ts = static_cast<int64_t>(encoded_timestamp_ns / 1000);
+            state->decoder.queue_nal(nal_data, nal_len, is_idr, ts);
+        };
+
+        callbacks.on_disconnected = [state](const char* reason) {
+            LOGI("Disconnected: %s", reason);
+            state->connected.store(false);
+            state->decoder_ready.store(false);
+            state->decoder_reset_requested.store(true);
+            {
+                std::lock_guard<std::mutex> lock(state->tracking_mutex);
+                state->tracking_pose_pending = false;
+            }
+            state->tracking_cv.notify_one();
+        };
+
+        auto client = std::make_shared<QLNKClient>(std::move(callbacks));
+        {
+            std::lock_guard<std::mutex> lock(state->client_mutex);
+            state->client = client;
         }
-        LOGW("Connection failed, retrying in 3 seconds...");
-        std::this_thread::sleep_for(std::chrono::seconds(3));
+
+        if (!client->connect("127.0.0.1", qlnk::DEFAULT_PORT)) {
+            {
+                std::lock_guard<std::mutex> lock(state->client_mutex);
+                if (state->client.get() == client.get()) {
+                    state->client.reset();
+                }
+            }
+            client->disconnect();
+            LOGW("Connection failed, retrying in 3 seconds...");
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            continue;
+        }
+
+        while (!state->should_quit.load() && client->is_connected()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+
+        client->disconnect();
+        {
+            std::lock_guard<std::mutex> lock(state->client_mutex);
+            if (state->client.get() == client.get()) {
+                state->client.reset();
+            }
+        }
+
+        if (!state->should_quit.load()) {
+            LOGI("Reconnect loop: retrying in 1 second...");
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    }
+}
+
+static void tracking_loop(AppState* state) {
+    while (!state->should_quit.load()) {
+        qlnk::HeadPosePayload pose{};
+        {
+            std::unique_lock<std::mutex> lock(state->tracking_mutex);
+            state->tracking_cv.wait_for(
+                lock,
+                std::chrono::milliseconds(10),
+                [state] {
+                    return state->should_quit.load() || state->tracking_pose_pending;
+                }
+            );
+            if (state->should_quit.load()) {
+                break;
+            }
+            if (!state->tracking_pose_pending) {
+                continue;
+            }
+            pose = state->pending_tracking_pose;
+            state->tracking_pose_pending = false;
+        }
+
+        std::shared_ptr<QLNKClient> client;
+        {
+            std::lock_guard<std::mutex> lock(state->client_mutex);
+            client = state->client;
+        }
+        if (client && client->is_connected()) {
+            client->send_head_pose(pose);
+        }
     }
 }
 
@@ -105,6 +180,7 @@ void android_main(struct android_app* app) {
 
     // --- Phase 3: Connect to Mac (in background thread for initial retry) ---
     std::thread connect_thread(connect_to_mac, &state);
+    std::thread tracking_thread(tracking_loop, &state);
 
     // --- Phase 4: Main loop ---
     LOGI("Entering main loop...");
@@ -133,6 +209,10 @@ void android_main(struct android_app* app) {
             continue;
         }
 
+        if (state.decoder_reset_requested.exchange(false)) {
+            state.decoder.stop();
+        }
+
         // Initialize decoder once connected and we have config
         if (state.connected.load() && !state.decoder_ready.load()) {
             LOGI("Initializing decoder: %dx%d, codec=%d",
@@ -159,11 +239,16 @@ void android_main(struct android_app* app) {
             // Get head pose
             XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
             if (state.xr.locate_views(views)) {
-                // Send head pose to Mac
-                if (state.client && state.client->is_connected()) {
-                    tracking::send_pose(*state.client, views,
-                                        state.xr.predicted_display_time());
+                qlnk::HeadPosePayload pose = tracking::build_pose(
+                    views,
+                    state.xr.predicted_display_time()
+                );
+                {
+                    std::lock_guard<std::mutex> lock(state.tracking_mutex);
+                    state.pending_tracking_pose = pose;
+                    state.tracking_pose_pending = true;
                 }
+                state.tracking_cv.notify_one();
             }
 
             // Render each eye
@@ -198,20 +283,28 @@ void android_main(struct android_app* app) {
     LOGI("Shutting down...");
 
     state.should_quit.store(true);
+    state.tracking_cv.notify_one();
 
-    if (state.client) {
-        state.client->disconnect();
+    std::shared_ptr<QLNKClient> client;
+    {
+        std::lock_guard<std::mutex> lock(state.client_mutex);
+        client = state.client;
+        state.client.reset();
+    }
+    if (client) {
+        client->disconnect();
     }
 
     if (connect_thread.joinable()) {
         connect_thread.join();
     }
+    if (tracking_thread.joinable()) {
+        tracking_thread.join();
+    }
 
     state.decoder.stop();
     state.renderer.destroy();
     state.xr.shutdown();
-
-    delete state.client;
 
     LOGI("=== Quest OpenXR Companion App Exited ===");
 }

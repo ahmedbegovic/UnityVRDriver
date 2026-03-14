@@ -250,7 +250,8 @@ void QLNKClient::handle_video_frame(const uint8_t* payload, size_t len) {
         // Single fragment — deliver immediately
         frames_decoded_.fetch_add(1);
         if (callbacks_.on_video_frame) {
-            callbacks_.on_video_frame(frame_idx, vfh.is_idr != 0, nal_data, nal_len);
+            callbacks_.on_video_frame(frame_idx, vfh.encoded_timestamp, vfh.is_idr != 0,
+                                      nal_data, nal_len);
         }
         return;
     }
@@ -262,6 +263,7 @@ void QLNKClient::handle_video_frame(const uint8_t* payload, size_t len) {
         auto& fb = frame_buffers_[frame_idx];
         fb.total_fragments = total_frags;
         if (vfh.is_idr) fb.is_idr = true;
+        fb.encoded_timestamp_ns = vfh.encoded_timestamp;
         fb.fragments[frag_idx] = std::vector<uint8_t>(nal_data, nal_data + nal_len);
 
         if (static_cast<int>(fb.fragments.size()) == total_frags) {
@@ -286,12 +288,13 @@ void QLNKClient::handle_video_frame(const uint8_t* payload, size_t len) {
             }
 
             bool is_idr = fb.is_idr;
+            uint64_t encoded_timestamp_ns = fb.encoded_timestamp_ns;
             frame_buffers_.erase(frame_idx);
             cleanup_old_frames(frame_idx);
 
             frames_decoded_.fetch_add(1);
             if (callbacks_.on_video_frame) {
-                callbacks_.on_video_frame(frame_idx, is_idr,
+                callbacks_.on_video_frame(frame_idx, encoded_timestamp_ns, is_idr,
                                           assembled.data(), assembled.size());
             }
         }

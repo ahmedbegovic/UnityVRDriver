@@ -20,6 +20,7 @@ public final class TransportManager: @unchecked Sendable {
     /// Start a TCP server and wait for a Quest to connect via ADB reverse port forwarding.
     /// Usage: run `adb reverse tcp:9944 tcp:9944` then launch the Quest companion app.
     public func listenForConnection(port: UInt16 = 9944) async throws {
+        ensureADBReverse(port: port)
         logger.info("Starting TCP server on port \(port), waiting for Quest connection...")
         let tcp = TCPServerTransport(port: port)
         try await tcp.connect()
@@ -126,6 +127,68 @@ public final class TransportManager: @unchecked Sendable {
     public func disconnect() async {
         await activeTransport?.disconnect()
         activeTransport = nil
+    }
+
+    private func ensureADBReverse(port: UInt16) {
+        guard let adbPath = resolveADBExecutablePath() else {
+            logger.warning("ADB reverse setup skipped on tcp:\(port): adb executable not found")
+            return
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: adbPath)
+        process.arguments = ["reverse", "tcp:\(port)", "tcp:\(port)"]
+
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = errorPipe
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus == 0 {
+                logger.info("ADB reverse ensured on tcp:\(port) via \(adbPath, privacy: .public)")
+            } else {
+                let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+                let errorText = String(data: errorData, encoding: .utf8) ?? "unknown error"
+                logger.warning("ADB reverse setup failed on tcp:\(port): \(errorText, privacy: .public)")
+            }
+        } catch {
+            logger.warning("Unable to launch adb reverse for tcp:\(port): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func resolveADBExecutablePath() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        var candidates: [String] = []
+
+        if let explicit = env["ADB_EXECUTABLE"], !explicit.isEmpty {
+            candidates.append(explicit)
+        }
+        if let sdkRoot = env["ANDROID_SDK_ROOT"], !sdkRoot.isEmpty {
+            candidates.append((sdkRoot as NSString).appendingPathComponent("platform-tools/adb"))
+        }
+        if let androidHome = env["ANDROID_HOME"], !androidHome.isEmpty {
+            candidates.append((androidHome as NSString).appendingPathComponent("platform-tools/adb"))
+        }
+
+        candidates.append((NSHomeDirectory() as NSString).appendingPathComponent("Library/Android/sdk/platform-tools/adb"))
+        candidates.append("/opt/homebrew/bin/adb")
+        candidates.append("/usr/local/bin/adb")
+
+        if let path = env["PATH"], !path.isEmpty {
+            for directory in path.split(separator: ":") where !directory.isEmpty {
+                candidates.append((String(directory) as NSString).appendingPathComponent("adb"))
+            }
+        }
+
+        let fileManager = FileManager.default
+        for candidate in candidates where fileManager.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+
+        return nil
     }
 }
 

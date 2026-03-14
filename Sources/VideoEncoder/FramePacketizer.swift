@@ -20,7 +20,13 @@ public final class FramePacketizer: Sendable {
         poseTimestamp: UInt64,
         sequenceBase: UInt32
     ) -> [VideoFramePacket] {
-        let encodedTimestamp = mach_absolute_time()
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let encodedTimestamp: UInt64
+        if pts.isNumeric && pts.seconds.isFinite && pts.seconds >= 0 {
+            encodedTimestamp = UInt64((pts.seconds * 1_000_000_000).rounded())
+        } else {
+            encodedTimestamp = mach_absolute_time()
+        }
 
         // Check if this is an IDR frame
         let isIDR = isKeyFrame(sampleBuffer)
@@ -77,11 +83,13 @@ public final class FramePacketizer: Sendable {
             return nil
         }
 
+        let codec = CMFormatDescriptionGetMediaSubType(formatDescription)
+
         // Get parameter sets (SPS/PPS for H.264, VPS/SPS/PPS for HEVC)
         var parameterData = Data()
-        let paramSetCount = getParameterSetCount(formatDescription)
+        let paramSetCount = getParameterSetCount(formatDescription, codec: codec)
         for i in 0..<paramSetCount {
-            if let paramData = getParameterSet(formatDescription, index: i) {
+            if let paramData = getParameterSet(formatDescription, codec: codec, index: i) {
                 // Annex-B start code
                 parameterData.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
                 parameterData.append(paramData)
@@ -102,23 +110,23 @@ public final class FramePacketizer: Sendable {
         }
 
         // Get NAL unit length size
-        var nalLengthSize: Int32 = 0
-        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-            formatDescription, parameterSetIndex: 0,
-            parameterSetPointerOut: nil, parameterSetSizeOut: nil,
-            parameterSetCountOut: nil, nalUnitHeaderLengthOut: &nalLengthSize
-        )
+        let nalLengthSize = getNALLengthSize(formatDescription, codec: codec)
+        guard nalLengthSize > 0 else { return nil }
 
         // Convert AVCC NAL units to Annex-B format
         var nalData = parameterData
         var offset = 0
 
-        while offset < totalLength {
+        while offset + nalLengthSize <= totalLength {
             // Read NAL unit length (big-endian, typically 4 bytes)
             var nalLength: UInt32 = 0
-            memcpy(&nalLength, ptr + offset, Int(nalLengthSize))
+            memcpy(&nalLength, ptr + offset, nalLengthSize)
             nalLength = UInt32(bigEndian: nalLength)
-            offset += Int(nalLengthSize)
+            offset += nalLengthSize
+
+            guard nalLength > 0, offset + Int(nalLength) <= totalLength else {
+                break
+            }
 
             // Add Annex-B start code + NAL unit data
             nalData.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
@@ -126,23 +134,70 @@ public final class FramePacketizer: Sendable {
             offset += Int(nalLength)
         }
 
-        return nalData
+        return nalData.isEmpty ? nil : nalData
     }
 
-    private func getParameterSetCount(_ formatDescription: CMFormatDescription) -> Int {
+    private func getParameterSetCount(_ formatDescription: CMFormatDescription, codec: FourCharCode) -> Int {
         var count: Int = 0
-        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-            formatDescription, parameterSetIndex: 0,
-            parameterSetPointerOut: nil, parameterSetSizeOut: nil,
-            parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil
-        )
+        if codec == kCMVideoCodecType_HEVC {
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                formatDescription, parameterSetIndex: 0,
+                parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+                parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil
+            )
+        } else {
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                formatDescription, parameterSetIndex: 0,
+                parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+                parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil
+            )
+        }
         return count
     }
 
-    private func getParameterSet(_ formatDescription: CMFormatDescription, index: Int) -> Data? {
+    private func getParameterSet(_ formatDescription: CMFormatDescription, codec: FourCharCode, index: Int) -> Data? {
+        if codec == kCMVideoCodecType_HEVC {
+            return getHEVCParameterSet(formatDescription, index: index)
+        }
+        return getH264ParameterSet(formatDescription, index: index)
+    }
+
+    private func getNALLengthSize(_ formatDescription: CMFormatDescription, codec: FourCharCode) -> Int {
+        var nalLengthSize: Int32 = 4
+        let status: OSStatus
+        if codec == kCMVideoCodecType_HEVC {
+            status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                formatDescription, parameterSetIndex: 0,
+                parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+                parameterSetCountOut: nil, nalUnitHeaderLengthOut: &nalLengthSize
+            )
+        } else {
+            status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                formatDescription, parameterSetIndex: 0,
+                parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+                parameterSetCountOut: nil, nalUnitHeaderLengthOut: &nalLengthSize
+            )
+        }
+        guard status == noErr else { return 0 }
+        return Int(nalLengthSize)
+    }
+
+    private func getH264ParameterSet(_ formatDescription: CMFormatDescription, index: Int) -> Data? {
         var paramPtr: UnsafePointer<UInt8>?
         var paramSize: Int = 0
         let status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            formatDescription, parameterSetIndex: index,
+            parameterSetPointerOut: &paramPtr, parameterSetSizeOut: &paramSize,
+            parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+        )
+        guard status == noErr, let ptr = paramPtr else { return nil }
+        return Data(bytes: ptr, count: paramSize)
+    }
+
+    private func getHEVCParameterSet(_ formatDescription: CMFormatDescription, index: Int) -> Data? {
+        var paramPtr: UnsafePointer<UInt8>?
+        var paramSize: Int = 0
+        let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
             formatDescription, parameterSetIndex: index,
             parameterSetPointerOut: &paramPtr, parameterSetSizeOut: &paramSize,
             parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil

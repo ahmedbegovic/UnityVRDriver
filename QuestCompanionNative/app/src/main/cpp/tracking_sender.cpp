@@ -4,7 +4,7 @@
 
 namespace tracking {
 
-void send_pose(QLNKClient& client, const XrView views[2], XrTime display_time) {
+qlnk::HeadPosePayload build_pose(const XrView views[2], XrTime display_time) {
     // Use the midpoint of both eye positions as head center.
     // In OpenXR, each eye's pose represents the eye position/orientation.
     // The head pose is approximately the average of both eyes.
@@ -40,6 +40,11 @@ void send_pose(QLNKClient& client, const XrView views[2], XrTime display_time) {
     pose.ang_vel_z = 0.0f;
     pose.confidence = 1.0f;
 
+    return pose;
+}
+
+void send_pose(QLNKClient& client, const XrView views[2], XrTime display_time) {
+    qlnk::HeadPosePayload pose = build_pose(views, display_time);
     client.send_head_pose(pose);
 }
 

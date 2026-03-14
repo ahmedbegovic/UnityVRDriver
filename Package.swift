@@ -75,6 +75,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreImage"),
             ]
         ),
         .executableTarget(
@@ -83,6 +84,7 @@ let package = Package(
             path: "App",
             exclude: ["Info.plist", "UnityDriver.entitlements"]
         ),
+        .testTarget(name: "SessionManagerTests", dependencies: ["SessionManager"]),
         .testTarget(name: "VideoEncoderTests", dependencies: ["VideoEncoder"]),
         .testTarget(name: "TransportTests", dependencies: ["QuestTransport"]),
         .testTarget(name: "TrackingTests", dependencies: ["TrackingSystem"]),

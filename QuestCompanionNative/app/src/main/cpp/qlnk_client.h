@@ -18,7 +18,7 @@ class QLNKClient {
 public:
     struct Callbacks {
         std::function<void(const qlnk::ConfigPayload&)> on_connected;
-        std::function<void(uint64_t frame_index, bool is_idr,
+        std::function<void(uint64_t frame_index, uint64_t encoded_timestamp_ns, bool is_idr,
                            const uint8_t* nal_data, size_t nal_len)> on_video_frame;
         std::function<void(const char* reason)> on_disconnected;
     };
@@ -69,6 +69,7 @@ private:
         std::unordered_map<int, std::vector<uint8_t>> fragments;
         int total_fragments = 0;
         bool is_idr = false;
+        uint64_t encoded_timestamp_ns = 0;
     };
     std::mutex frame_mutex_;
     std::unordered_map<uint64_t, FrameBuffer> frame_buffers_;

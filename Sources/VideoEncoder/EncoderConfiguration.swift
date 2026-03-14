@@ -10,10 +10,10 @@ public struct EncoderConfiguration: Sendable {
     public var sliceMode: SliceMode
 
     public init(
-        width: Int = 4128,
-        height: Int = 2208,
-        frameRate: Int = 90,
-        bitrate: Int = 150_000_000,
+        width: Int = 2880,
+        height: Int = 1584,
+        frameRate: Int = 72,
+        bitrate: Int = 60_000_000,
         codec: VideoCodec = .h264,
         profile: VideoProfile = .high,
         sliceMode: SliceMode = .perEye

@@ -11,6 +11,7 @@ QuestCompanion/.idea/
 QuestCompanion/app/build/
 QuestCompanion/local.properties
 QuestCompanionNative/.gradle/
+QuestCompanionNative/.gradle-user/
 QuestCompanionNative/.idea/
 QuestCompanionNative/app/.cxx/
 QuestCompanionNative/app/build/

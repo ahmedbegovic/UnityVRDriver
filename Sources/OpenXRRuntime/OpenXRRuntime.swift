@@ -1,12 +1,63 @@
 import Foundation
+import Dispatch
 import os
 import simd
 import Metal
 import CoreMedia
+import CoreImage
+import CoreGraphics
 import TrackingSystem
 import MetalRenderer
 import VideoEncoder
 import QuestTransport
+
+enum RuntimeDefaults {
+    static let eyeWidth = 1440
+    static let eyeHeight = 1584
+    static let refreshRate = 72
+    static let bitrateKbps = 60_000
+    static let supportedSwapchainFormats: [Int64] = [
+        115, // MTLPixelFormat.rgba16Float
+        81,  // MTLPixelFormat.bgra8Unorm_srgb
+        71,  // MTLPixelFormat.rgba8Unorm_srgb
+        80,  // MTLPixelFormat.bgra8Unorm
+        70,  // MTLPixelFormat.rgba8Unorm
+        90,  // MTLPixelFormat.rgb10a2Unorm
+        92,  // MTLPixelFormat.rg11b10Float
+    ]
+
+    static var totalWidth: Int { eyeWidth * 2 }
+
+    static var effectiveCodec: EncoderConfiguration.VideoCodec {
+        totalWidth > 4096 || eyeHeight > 4096 ? .hevc : .h264
+    }
+
+    static var configPacket: ConfigPacket {
+        ConfigPacket(
+            width: UInt32(totalWidth),
+            height: UInt32(eyeHeight),
+            refreshRate: UInt32(refreshRate),
+            codec: effectiveCodec == .h264 ? 0 : 1,
+            bitrateKbps: UInt32(bitrateKbps)
+        )
+    }
+
+    static var encoderConfiguration: EncoderConfiguration {
+        EncoderConfiguration(
+            width: totalWidth,
+            height: eyeHeight,
+            frameRate: refreshRate,
+            bitrate: bitrateKbps * 1000,
+            codec: effectiveCodec,
+            profile: .high,
+            sliceMode: .perEye
+        )
+    }
+}
+
+private func monotonicTimeNanos() -> Int64 {
+    Int64(DispatchTime.now().uptimeNanoseconds)
+}
 
 // MARK: - Handle Registry
 
@@ -126,6 +177,13 @@ final class OpenXRSession {
     var state: Int32 = XR_SESSION_STATE_IDLE
     var isRunning: Bool = false
     var frameActive: Bool = false
+    var waitFrameCallCount: UInt64 = 0
+    var submittedFrameCount: UInt64 = 0
+    var encodedFrameCount: UInt64 = 0
+    var locateViewsCallCount: UInt64 = 0
+    var acquireSwapchainCallCount: UInt64 = 0
+    var releaseSwapchainCallCount: UInt64 = 0
+    var streamReady: Bool = false
 
     // Underlying subsystems
     var trackingManager: TrackingManager?
@@ -133,12 +191,14 @@ final class OpenXRSession {
 
     // Frame timing
     var frameIndex: UInt64 = 0
-    var displayPeriodNanos: Int64 = 11_111_111 // ~90Hz
+    var displayPeriodNanos: Int64 = 13_888_889 // ~72Hz
+    var nextPredictedDisplayTimeNanos: XrTime = 0
 
     // Transport and encoding for streaming to Quest
     var videoEncoder: VideoEncoderSession?
     var framePacketizer: FramePacketizer?
     var transportManager: TransportManager?
+    var compositorContext: CIContext?
 
     // Attached action sets
     var attachedActionSets: [UInt64] = []
@@ -149,8 +209,7 @@ final class OpenXRSession {
     }
 
     var predictedDisplayTimeNanos: XrTime {
-        // Current time + one frame period as prediction target
-        Int64(mach_absolute_time()) + displayPeriodNanos
+        nextPredictedDisplayTimeNanos
     }
 }
 
@@ -179,17 +238,28 @@ final class OpenXRSwapchain {
     let height: Int
     let format: Int64
     let imageCount: Int
+    let arraySize: Int
+    let textures: [MTLTexture]
 
+    var nextAcquireIndex: Int = 0
     var acquiredIndex: Int? = nil
     var waitedIndex: Int? = nil
+    var lastReleasedIndex: Int? = nil
 
-    init(session: OpenXRSession, width: Int, height: Int, format: Int64, imageCount: Int) {
+    init(session: OpenXRSession, width: Int, height: Int, format: Int64, imageCount: Int, arraySize: Int, textures: [MTLTexture]) {
         self.session = session
         self.width = width
         self.height = height
         self.format = format
         self.imageCount = imageCount
+        self.arraySize = arraySize
+        self.textures = textures
     }
+}
+
+struct SubmittedProjectionView {
+    let swapchainHandle: XrSwapchain
+    let imageArrayIndex: Int
 }
 
 /// Represents an XrActionSet — a group of related input actions.
@@ -285,11 +355,16 @@ extension OpenXRRuntimeEngine {
         }
 
         let session = OpenXRSession(instance: instance)
+        let streamConfig = RuntimeDefaults.configPacket
+        session.displayPeriodNanos = Int64(1_000_000_000 / RuntimeDefaults.refreshRate)
 
         // Initialize subsystems
         do {
             session.trackingManager = TrackingManager()
             session.renderer = try Renderer()
+            if let device = metalCommandQueue?.device ?? session.renderer?.device {
+                session.compositorContext = CIContext(mtlDevice: device)
+            }
         } catch {
             logger.error("Failed to initialize subsystems: \(error.localizedDescription)")
             return (XR_ERROR_RUNTIME_FAILURE, XR_NULL_HANDLE)
@@ -299,10 +374,12 @@ extension OpenXRRuntimeEngine {
         let transport = TransportManager()
         session.transportManager = transport
 
-        let encoder = VideoEncoderSession()
+        let encoder = VideoEncoderSession(config: RuntimeDefaults.encoderConfiguration)
         session.videoEncoder = encoder
 
-        let packetizer = FramePacketizer()
+        // ADB-reversed TCP can carry large payloads, so avoid fragment reassembly
+        // on the Quest companion app until that path is proven stable.
+        let packetizer = FramePacketizer(maxPayloadSize: 512 * 1024)
         session.framePacketizer = packetizer
 
         // Wire encoder output → packetize → send via transport
@@ -313,6 +390,10 @@ extension OpenXRRuntimeEngine {
                   let transport = session.transportManager else { return }
 
             frameCounter += 1
+            session.encodedFrameCount = frameCounter
+            if frameCounter <= 5 || frameCounter.isMultiple(of: 300) {
+                self.logger.info("Encoded frame ready: frameIndex=\(frameCounter), pts=\(presentationTime.seconds, format: .fixed(precision: 3))")
+            }
             let poseTimestamp = session.trackingManager?.currentHeadPose.timestamp ?? 0
             let packets = packetizer.packetize(
                 sampleBuffer: sampleBuffer,
@@ -320,6 +401,12 @@ extension OpenXRRuntimeEngine {
                 poseTimestamp: poseTimestamp,
                 sequenceBase: UInt32(frameCounter * 100)
             )
+
+            if packets.isEmpty {
+                self.logger.warning("Packetizer returned 0 packets for frame \(frameCounter)")
+            } else if frameCounter <= 5 || frameCounter.isMultiple(of: 300) {
+                self.logger.info("Packetized frame \(frameCounter) into \(packets.count) packets")
+            }
 
             Task {
                 for packet in packets {
@@ -345,21 +432,24 @@ extension OpenXRRuntimeEngine {
                 self.logger.info("Starting TCP server for Quest connection...")
                 try await transport.listenForConnection()
                 try await transport.performHandshake()
+                _ = try await transport.negotiate(config: streamConfig)
 
                 // Configure video encoder with transport-negotiated settings
                 try encoder.configure()
 
                 // Configure renderer for the connected Quest's resolution
                 try session.renderer?.configure(
-                    eyeWidth: 2064,
-                    eyeHeight: 2208
+                    eyeWidth: Int(streamConfig.width) / 2,
+                    eyeHeight: Int(streamConfig.height)
                 )
 
+                session.streamReady = true
                 // Start receiving tracking data from Quest
                 self.startTrackingReceiver(session: session, transport: transport)
 
                 self.logger.info("Quest connected — streaming pipeline ready")
             } catch {
+                session.streamReady = false
                 self.logger.error("Transport setup failed: \(error.localizedDescription)")
             }
         }
@@ -367,9 +457,10 @@ extension OpenXRRuntimeEngine {
         let handle = handles.allocate(session)
         instance.sessions.append(handle)
 
-        // Transition to IDLE → READY
+        // Transition to IDLE → READY (must update session.state so xrBeginSession check passes)
         session.state = XR_SESSION_STATE_IDLE
         enqueueEvent(.sessionStateChanged(session: handle, state: XR_SESSION_STATE_IDLE))
+        session.state = XR_SESSION_STATE_READY
         enqueueEvent(.sessionStateChanged(session: handle, state: XR_SESSION_STATE_READY))
 
         logger.info("OpenXR session created (handle: \(handle))")
@@ -400,9 +491,12 @@ extension OpenXRRuntimeEngine {
         }
 
         session.isRunning = true
+        session.nextPredictedDisplayTimeNanos = monotonicTimeNanos() + session.displayPeriodNanos
         session.state = XR_SESSION_STATE_SYNCHRONIZED
         enqueueEvent(.sessionStateChanged(session: sessionHandle, state: XR_SESSION_STATE_SYNCHRONIZED))
+        session.state = XR_SESSION_STATE_VISIBLE
         enqueueEvent(.sessionStateChanged(session: sessionHandle, state: XR_SESSION_STATE_VISIBLE))
+        session.state = XR_SESSION_STATE_FOCUSED
         enqueueEvent(.sessionStateChanged(session: sessionHandle, state: XR_SESSION_STATE_FOCUSED))
 
         logger.info("OpenXR session begun")
@@ -418,6 +512,7 @@ extension OpenXRRuntimeEngine {
         }
 
         session.isRunning = false
+        session.nextPredictedDisplayTimeNanos = 0
         session.state = XR_SESSION_STATE_IDLE
         enqueueEvent(.sessionStateChanged(session: sessionHandle, state: XR_SESSION_STATE_IDLE))
 
@@ -444,6 +539,7 @@ extension OpenXRRuntimeEngine {
         if let transport = session.transportManager {
             Task { await transport.disconnect() }
         }
+        session.streamReady = false
         session.videoEncoder = nil
         session.framePacketizer = nil
         session.transportManager = nil
@@ -462,11 +558,22 @@ extension OpenXRRuntimeEngine {
             return (XR_ERROR_SESSION_NOT_RUNNING, XrFrameState())
         }
 
+        let now = monotonicTimeNanos()
+        if session.nextPredictedDisplayTimeNanos == 0 {
+            session.nextPredictedDisplayTimeNanos = now + session.displayPeriodNanos
+        }
+        let sleepNanos = session.nextPredictedDisplayTimeNanos - now
+        if sleepNanos > 1_000_000 {
+            Thread.sleep(forTimeInterval: Double(sleepNanos) / 1_000_000_000.0)
+        }
+
         var state = XrFrameState()
         state.predictedDisplayTime = session.predictedDisplayTimeNanos
         state.predictedDisplayPeriod = session.displayPeriodNanos
         state.shouldRender = session.state == XR_SESSION_STATE_VISIBLE ||
                               session.state == XR_SESSION_STATE_FOCUSED ? XR_TRUE : XR_FALSE
+
+        session.nextPredictedDisplayTimeNanos = state.predictedDisplayTime + session.displayPeriodNanos
 
         return (XR_SUCCESS, state)
     }
@@ -495,25 +602,16 @@ extension OpenXRRuntimeEngine {
     }
 
     /// Called from xrEndFrame after parsing the submitted composition layers.
-    /// Reads the swapchain texture and feeds it to the video encoder for streaming to Quest.
-    func captureSubmittedFrame(sessionHandle: XrSession, swapchainHandle: XrSwapchain) {
+    /// Composites the submitted eye textures into the BGRA encoder surface.
+    func captureSubmittedFrame(sessionHandle: XrSession, submittedViews: [SubmittedProjectionView]) {
         guard let session = handles.resolve(sessionHandle, as: OpenXRSession.self) else { return }
-        guard handles.resolve(swapchainHandle, as: OpenXRSwapchain.self) != nil else { return }
-        guard let renderer = session.renderer else { return }
-
-        // Get the last released swapchain image index for capture
-        let frameIndex = session.frameIndex
-        let textureIndex = Int(frameIndex % 3) // Triple-buffered
-
-        // Get the zero-copy CVPixelBuffer from the frame capture system
-        let pixelBuffer = renderer.frameCapture.pixelBuffer(at: textureIndex)
-
-        // Feed to the video encoder if the session has one configured
-        if let encoder = session.videoEncoder {
-            let pts = CMTime(value: Int64(frameIndex), timescale: CMTimeScale(90))
-            let poseTimestamp = session.trackingManager?.currentHeadPose.timestamp ?? 0
-            encoder.encode(pixelBuffer: pixelBuffer, presentationTime: pts, poseTimestamp: poseTimestamp)
+        guard !submittedViews.isEmpty else { return }
+        guard session.streamReady else { return }
+        session.submittedFrameCount += 1
+        if session.submittedFrameCount <= 5 || session.submittedFrameCount.isMultiple(of: 300) {
+            logger.info("Capturing submitted frame \(session.submittedFrameCount) with \(submittedViews.count) views")
         }
+        encodeEyeTextures(submittedViews, session: session)
     }
 
     // MARK: Views
@@ -671,6 +769,147 @@ extension OpenXRRuntimeEngine {
         return XR_SUCCESS
     }
 
+    private func metalPixelFormat(for rawValue: Int64) -> MTLPixelFormat? {
+        switch rawValue {
+        case 115: return .rgba16Float
+        case 81: return .bgra8Unorm_srgb
+        case 71: return .rgba8Unorm_srgb
+        case 80: return .bgra8Unorm
+        case 70: return .rgba8Unorm
+        case 90: return .rgb10a2Unorm
+        case 92: return .rg11b10Float
+        default: return nil
+        }
+    }
+
+    private func createSwapchainTextures(
+        device: MTLDevice,
+        pixelFormat: MTLPixelFormat,
+        width: Int,
+        height: Int,
+        imageCount: Int,
+        arraySize: Int
+    ) -> [MTLTexture]? {
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = arraySize > 1 ? .type2DArray : .type2D
+        descriptor.pixelFormat = pixelFormat
+        descriptor.width = width
+        descriptor.height = height
+        descriptor.arrayLength = max(arraySize, 1)
+        descriptor.mipmapLevelCount = 1
+        descriptor.sampleCount = 1
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+
+        var textures: [MTLTexture] = []
+        textures.reserveCapacity(imageCount)
+        for _ in 0..<imageCount {
+            guard let texture = device.makeTexture(descriptor: descriptor) else {
+                return nil
+            }
+            textures.append(texture)
+        }
+        return textures
+    }
+
+    private func encodeEyeTextures(
+        _ submittedViews: [SubmittedProjectionView],
+        session: OpenXRSession
+    ) {
+        guard let renderer = session.renderer,
+              let encoder = session.videoEncoder,
+              let compositorContext = session.compositorContext,
+              let commandQueue = metalCommandQueue else {
+            if session.frameIndex <= 5 || session.frameIndex.isMultiple(of: 300) {
+                logger.error("Skipping encode for frame \(session.frameIndex): renderer/encoder/compositor/commandQueue unavailable")
+            }
+            return
+        }
+
+        let (destinationTexture, captureIndex) = renderer.frameCapture.nextRenderTarget()
+        renderer.frameCapture.markInFlight(index: captureIndex)
+
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+            renderer.frameCapture.markAvailable(index: captureIndex)
+            return
+        }
+
+        let destinationRect = CGRect(
+            x: 0,
+            y: 0,
+            width: destinationTexture.width,
+            height: destinationTexture.height
+        )
+        let outputEyeWidth = CGFloat(destinationTexture.width / 2)
+        let outputEyeHeight = CGFloat(destinationTexture.height)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+        var composedImage = CIImage(color: .black).cropped(to: destinationRect)
+
+        var copiedEyeCount = 0
+        for (eyeIndex, submittedView) in submittedViews.prefix(2).enumerated() {
+            guard let swapchain = handles.resolve(submittedView.swapchainHandle, as: OpenXRSwapchain.self),
+                  let releasedIndex = swapchain.lastReleasedIndex ?? swapchain.waitedIndex ?? swapchain.acquiredIndex,
+                  releasedIndex < swapchain.textures.count else {
+                continue
+            }
+
+            let baseTexture = swapchain.textures[releasedIndex]
+            let sourceTexture: MTLTexture
+            if swapchain.arraySize > 1 {
+                guard submittedView.imageArrayIndex < swapchain.arraySize,
+                      let sliceTexture = baseTexture.makeTextureView(
+                        pixelFormat: baseTexture.pixelFormat,
+                        textureType: .type2D,
+                        levels: 0..<1,
+                        slices: submittedView.imageArrayIndex..<(submittedView.imageArrayIndex + 1)
+                      ) else {
+                    continue
+                }
+                sourceTexture = sliceTexture
+            } else {
+                sourceTexture = baseTexture
+            }
+
+            guard let sourceImage = CIImage(mtlTexture: sourceTexture, options: nil) else {
+                continue
+            }
+
+            let scaleX = outputEyeWidth / CGFloat(sourceTexture.width)
+            let scaleY = outputEyeHeight / CGFloat(sourceTexture.height)
+            let scaledImage = sourceImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+            let translatedImage = scaledImage.transformed(
+                by: CGAffineTransform(translationX: CGFloat(eyeIndex) * outputEyeWidth, y: 0)
+            )
+            composedImage = translatedImage.composited(over: composedImage)
+            copiedEyeCount += 1
+        }
+
+        if copiedEyeCount == 0 {
+            renderer.frameCapture.markAvailable(index: captureIndex)
+            if session.frameIndex <= 5 || session.frameIndex.isMultiple(of: 300) {
+                logger.warning("No submitted eye textures were available for frame \(session.frameIndex)")
+            }
+            return
+        }
+
+        compositorContext.render(
+            composedImage,
+            to: destinationTexture,
+            commandBuffer: commandBuffer,
+            bounds: destinationRect,
+            colorSpace: colorSpace
+        )
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        renderer.frameCapture.markAvailable(index: captureIndex)
+
+        let pixelBuffer = renderer.frameCapture.pixelBuffer(at: captureIndex)
+        let pts = CMTime(value: Int64(session.frameIndex), timescale: CMTimeScale(RuntimeDefaults.refreshRate))
+        let poseTimestamp = session.trackingManager?.currentHeadPose.timestamp ?? 0
+        encoder.encode(pixelBuffer: pixelBuffer, presentationTime: pts, poseTimestamp: poseTimestamp)
+    }
+
     // MARK: Swapchain
 
     func createSwapchain(sessionHandle: XrSession, width: Int, height: Int,
@@ -679,6 +918,26 @@ extension OpenXRRuntimeEngine {
         guard let session = handles.resolve(sessionHandle, as: OpenXRSession.self) else {
             return (XR_ERROR_HANDLE_INVALID, XR_NULL_HANDLE)
         }
+        guard RuntimeDefaults.supportedSwapchainFormats.contains(format) else {
+            logger.error("Unsupported swapchain format requested: \(format)")
+            return (XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED, XR_NULL_HANDLE)
+        }
+        if sampleCount != 1 {
+            logger.warning("Swapchain sampleCount \(sampleCount) is not supported; expected 1")
+        }
+        guard let renderer = session.renderer,
+              let pixelFormat = metalPixelFormat(for: format),
+              let textures = createSwapchainTextures(
+                device: metalCommandQueue?.device ?? renderer.device,
+                pixelFormat: pixelFormat,
+                width: width,
+                height: height,
+                imageCount: 3,
+                arraySize: arraySize
+              ) else {
+            logger.error("Failed to allocate Metal textures for swapchain format \(format)")
+            return (XR_ERROR_RUNTIME_FAILURE, XR_NULL_HANDLE)
+        }
 
         let imageCount = 3 // Triple-buffered
         let swapchain = OpenXRSwapchain(
@@ -686,19 +945,22 @@ extension OpenXRRuntimeEngine {
             width: width,
             height: height,
             format: format,
-            imageCount: imageCount
+            imageCount: imageCount,
+            arraySize: arraySize,
+            textures: textures
         )
 
-        // Configure the renderer with swapchain dimensions
+        // Configure the encoder output as side-by-side stereo. Unity typically creates per-eye swapchains.
+        let outputEyeWidth = width == RuntimeDefaults.totalWidth ? width / 2 : width
         do {
-            try session.renderer?.configure(eyeWidth: width / 2, eyeHeight: height)
+            try renderer.configure(eyeWidth: outputEyeWidth, eyeHeight: height)
         } catch {
             logger.error("Failed to configure renderer for swapchain: \(error.localizedDescription)")
             return (XR_ERROR_RUNTIME_FAILURE, XR_NULL_HANDLE)
         }
 
         let handle = handles.allocate(swapchain)
-        logger.info("Swapchain created: \(width)x\(height), \(imageCount) images")
+        logger.info("Swapchain created: \(width)x\(height), format=\(format), arraySize=\(arraySize), images=\(imageCount)")
         return (XR_SUCCESS, handle)
     }
 
@@ -706,14 +968,10 @@ extension OpenXRRuntimeEngine {
         guard let swapchain = handles.resolve(swapchainHandle, as: OpenXRSwapchain.self) else {
             return (XR_ERROR_HANDLE_INVALID, 0)
         }
-
-        if let renderer = swapchain.session.renderer {
-            let (_, index) = renderer.frameCapture.nextRenderTarget()
-            swapchain.acquiredIndex = index
-            return (XR_SUCCESS, UInt32(index))
-        }
-
-        return (XR_ERROR_RUNTIME_FAILURE, 0)
+        let index = swapchain.nextAcquireIndex
+        swapchain.nextAcquireIndex = (swapchain.nextAcquireIndex + 1) % swapchain.imageCount
+        swapchain.acquiredIndex = index
+        return (XR_SUCCESS, UInt32(index))
     }
 
     func waitSwapchainImage(_ swapchainHandle: XrSwapchain, timeout: XrDuration) -> XrResult {
@@ -730,7 +988,7 @@ extension OpenXRRuntimeEngine {
         }
 
         if let index = swapchain.waitedIndex {
-            swapchain.session.renderer?.frameCapture.markAvailable(index: index)
+            swapchain.lastReleasedIndex = index
         }
         swapchain.acquiredIndex = nil
         swapchain.waitedIndex = nil
@@ -741,13 +999,8 @@ extension OpenXRRuntimeEngine {
         guard handles.resolve(sessionHandle, as: OpenXRSession.self) != nil else {
             return (XR_ERROR_HANDLE_INVALID, [])
         }
-        // Metal pixel formats we support
-        let formats: [Int64] = [
-            80,  // MTLPixelFormat.bgra8Unorm
-            81,  // MTLPixelFormat.bgra8Unorm_srgb
-            70,  // MTLPixelFormat.rgba8Unorm
-        ]
-        return (XR_SUCCESS, formats)
+        // FrameCapture currently exposes IOSurface-backed BGRA8 textures only.
+        return (XR_SUCCESS, RuntimeDefaults.supportedSwapchainFormats)
     }
 
     func destroySwapchain(_ swapchainHandle: XrSwapchain) -> XrResult {
