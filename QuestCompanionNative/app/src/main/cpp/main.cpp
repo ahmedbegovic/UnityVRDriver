@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <sys/system_properties.h>
 
 #include "log.h"
 #include "openxr_session.h"
@@ -88,7 +89,14 @@ static void connect_to_mac(AppState* state) {
             state->client = client;
         }
 
-        if (!client->connect("127.0.0.1", qlnk::DEFAULT_PORT)) {
+        // Read server host from system property (set via: adb shell setprop debug.questlink.host <ip>)
+        // Falls back to 127.0.0.1 for ADB reverse port forwarding (USB) when not set.
+        char host_prop[PROP_VALUE_MAX] = {};
+        __system_property_get("debug.questlink.host", host_prop);
+        const char* host = (host_prop[0] != '\0') ? host_prop : "127.0.0.1";
+        LOGI("Connecting to %s:%d", host, qlnk::DEFAULT_PORT);
+
+        if (!client->connect(host, qlnk::DEFAULT_PORT)) {
             {
                 std::lock_guard<std::mutex> lock(state->client_mutex);
                 if (state->client.get() == client.get()) {

@@ -49,9 +49,17 @@ public final class VRSession: @unchecked Sendable {
     private var renderErrors: UInt64 = 0
     private var isStreaming = false
 
-    // Backpressure: track the in-flight legacy frame send so the render loop
-    // doesn't outrun transport. The next frame send waits for this to complete.
-    private var legacySendTask: Task<Void, Never>?
+    // Async encode: stores per-frame metadata so the GPU completion callback
+    // can dispatch encoding without blocking the render loop.
+    private var pendingEncodes: [UInt64: (textureIndex: Int, poseTimestamp: UInt64)] = [:]
+    private let pendingEncodesLock = NSLock()
+    private let encodeQueue = DispatchQueue(label: "com.questlink.encode")
+
+    // Legacy send: latest-frame-wins pattern replaces the old chained-task
+    // serialization that caused transport backpressure to stall the pipeline.
+    private var pendingLegacyFrame: (packets: [VideoFramePacket], frameIndex: UInt64)?
+    private let pendingFrameLock = NSLock()
+    private var legacySendLoopTask: Task<Void, Never>?
 
     // Pipeline latency estimate (updated dynamically from LatencyTracker)
     private var estimatedPipelineLatencyNanos: UInt64 = 15_000_000 // 15ms initial
@@ -188,11 +196,12 @@ public final class VRSession: @unchecked Sendable {
                         eyeHeight: self.configuration.eyeHeight
                     )
 
-                    // Wire GPU completion callback for latency tracking (Phase 3)
+                    // Wire GPU completion callback: latency tracking + async encode dispatch
                     self.renderer.onGPUComplete = { [weak self] frameIdx, gpuNanos in
                         guard let self else { return }
                         self.latencyTracker.recordGPUTime(frameIndex: frameIdx, gpuNanos: gpuNanos)
                         self.renderer.frameCapture.markAvailable(index: Int(frameIdx % 3))
+                        self.dispatchEncode(frameIndex: frameIdx)
                     }
 
                     // Wire encoder output to ALVR packetizer
@@ -252,11 +261,12 @@ public final class VRSession: @unchecked Sendable {
             eyeHeight: configuration.eyeHeight
         )
 
-        // Wire GPU completion callback for latency tracking (Phase 3)
+        // Wire GPU completion callback: latency tracking + async encode dispatch
         renderer.onGPUComplete = { [weak self] frameIdx, gpuNanos in
             guard let self else { return }
             self.latencyTracker.recordGPUTime(frameIndex: frameIdx, gpuNanos: gpuNanos)
             self.renderer.frameCapture.markAvailable(index: Int(frameIdx % 3))
+            self.dispatchEncode(frameIndex: frameIdx)
         }
 
         videoEncoder.onEncodedFrame = { [weak self] sampleBuffer, presentationTime in
@@ -268,6 +278,7 @@ public final class VRSession: @unchecked Sendable {
 
         state = .streaming
         isStreaming = true
+        startLegacySendLoop()
         logger.info("Legacy session started — streaming at \(self.configuration.refreshRate)Hz")
         await runRenderLoop()
     }
@@ -303,6 +314,7 @@ public final class VRSession: @unchecked Sendable {
             guard let self else { return }
             self.latencyTracker.recordGPUTime(frameIndex: frameIdx, gpuNanos: gpuNanos)
             self.renderer.frameCapture.markAvailable(index: Int(frameIdx % 3))
+            self.dispatchEncode(frameIndex: frameIdx)
         }
 
         videoEncoder.onEncodedFrame = { [weak self] sampleBuffer, presentationTime in
@@ -314,6 +326,7 @@ public final class VRSession: @unchecked Sendable {
 
         state = .streaming
         isStreaming = true
+        startLegacySendLoop()
         logger.info("TCP server session started — streaming to Quest at \(self.configuration.refreshRate)Hz")
         await runRenderLoop()
     }
@@ -335,6 +348,7 @@ public final class VRSession: @unchecked Sendable {
             guard let self else { return }
             self.latencyTracker.recordGPUTime(frameIndex: frameIdx, gpuNanos: gpuNanos)
             self.renderer.frameCapture.markAvailable(index: Int(frameIdx % 3))
+            self.dispatchEncode(frameIndex: frameIdx)
         }
 
         // In loopback mode, just record encode completion (don't send anywhere)
@@ -355,6 +369,10 @@ public final class VRSession: @unchecked Sendable {
     public func stop() async {
         isStreaming = false
         state = .disconnected
+
+        // Stop legacy send loop
+        legacySendLoopTask?.cancel()
+        legacySendLoopTask = nil
 
         // Stop audio
         audioCapture.stopCapture()
@@ -392,22 +410,16 @@ public final class VRSession: @unchecked Sendable {
             let displayTime = frameStart + estimatedPipelineLatencyNanos
             let pose = trackingManager.predictedPose(displayTime: displayTime)
 
-            // Render stereo frame
+            // Render stereo frame — encoding is dispatched asynchronously
+            // from the GPU completion callback, not blocked here.
             do {
                 let frameResult = try renderer.renderStereoFrame(pose: pose, frameIndex: currentFrame)
                 latencyTracker.recordRenderEnd(frameIndex: currentFrame)
 
-                // Wait for GPU to finish writing to the IOSurface before encoding
-                renderer.waitForLastRender()
-
-                // Get the zero-copy pixel buffer and encode
-                let pixelBuffer = renderer.frameCapture.pixelBuffer(at: frameResult.textureIndex)
-                let pts = CMTime(value: Int64(currentFrame), timescale: CMTimeScale(configuration.refreshRate))
-                videoEncoder.encode(
-                    pixelBuffer: pixelBuffer,
-                    presentationTime: pts,
-                    poseTimestamp: pose.timestamp
-                )
+                // Store metadata for the GPU completion callback to use when encoding
+                pendingEncodesLock.lock()
+                pendingEncodes[currentFrame] = (textureIndex: frameResult.textureIndex, poseTimestamp: pose.timestamp)
+                pendingEncodesLock.unlock()
             } catch {
                 renderErrors += 1
                 bitrateController.reportFrameDropped()
@@ -553,52 +565,71 @@ public final class VRSession: @unchecked Sendable {
 
         if packets.isEmpty {
             logger.warning("Frame \(currentFrame): packetizer returned 0 packets")
+            return
         }
 
-        // Serialize frame sends: wait for the previous frame's send to finish
-        // before starting this one. This applies transport backpressure —
-        // if the link or decoder can't keep up, the render loop slows down
-        // instead of building unbounded latency in an async task queue.
-        let previousSend = legacySendTask
-        legacySendTask = Task {
-            // Wait for previous frame to finish sending
-            await previousSend?.value
+        // Latest-frame-wins: store this frame and let the send loop pick it up.
+        // If a newer frame arrives before the previous one finishes sending,
+        // the stale frame is dropped — keeping latency bounded.
+        pendingFrameLock.lock()
+        pendingLegacyFrame = (packets: packets, frameIndex: currentFrame)
+        pendingFrameLock.unlock()
+    }
 
-            let sendStart = mach_absolute_time()
-            for packet in packets {
-                let wireData = packet.serialize()
-                do {
-                    try await legacyTransportManager.sendPacket(
-                        type: .videoFrame,
-                        payload: wireData,
-                        channel: .video,
-                        priority: .normal
-                    )
-                } catch {
-                    let action = errorRecovery.handleTransportError(error)
-                    switch action {
-                    case .requestIDR:
-                        if errorRecovery.shouldRequestIDR() {
-                            videoEncoder.forceIDR()
+    /// Persistent send loop that drains the latest pending legacy frame.
+    /// Drops stale frames instead of queuing them, preventing transport
+    /// backpressure from stalling the render pipeline.
+    private func startLegacySendLoop() {
+        legacySendLoopTask = Task { [weak self] in
+            while let self, self.isStreaming {
+                // Grab the latest pending frame (if any)
+                self.pendingFrameLock.lock()
+                let frame = self.pendingLegacyFrame
+                self.pendingLegacyFrame = nil
+                self.pendingFrameLock.unlock()
+
+                guard let frame else {
+                    // No frame ready — yield briefly and check again
+                    try? await Task.sleep(nanoseconds: 1_000_000) // 1ms
+                    continue
+                }
+
+                let sendStart = mach_absolute_time()
+                for packet in frame.packets {
+                    let wireData = packet.serialize()
+                    do {
+                        try await self.legacyTransportManager.sendPacket(
+                            type: .videoFrame,
+                            payload: wireData,
+                            channel: .video,
+                            priority: .normal
+                        )
+                    } catch {
+                        let action = self.errorRecovery.handleTransportError(error)
+                        switch action {
+                        case .requestIDR:
+                            if self.errorRecovery.shouldRequestIDR() {
+                                self.videoEncoder.forceIDR()
+                            }
+                        case .reconnect:
+                            self.logger.warning("Reconnection needed")
+                        case .reconnectWithBackoff(let delay):
+                            self.logger.warning("Reconnection with backoff: \(delay)s")
+                            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        case .abort:
+                            self.logger.error("Too many errors, stopping session")
+                            await self.stop()
+                            return
                         }
-                    case .reconnect:
-                        logger.warning("Reconnection needed")
-                    case .reconnectWithBackoff(let delay):
-                        logger.warning("Reconnection with backoff: \(delay)s")
-                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    case .abort:
-                        logger.error("Too many errors, stopping session")
-                        await stop()
-                        return
                     }
                 }
+                let sendElapsed = mach_absolute_time() - sendStart
+                let sendRTT = Double(self.machToNanos(sendElapsed)) / 1_000_000_000.0
+                self.framesSent += 1
+                self.latencyTracker.recordSendTime(frameIndex: frame.frameIndex)
+                self.bitrateController.reportFrameDelivered(rtt: sendRTT)
+                self.errorRecovery.reportSuccess()
             }
-            let sendElapsed = mach_absolute_time() - sendStart
-            let sendRTT = Double(self.machToNanos(sendElapsed)) / 1_000_000_000.0
-            self.framesSent += 1
-            latencyTracker.recordSendTime(frameIndex: currentFrame)
-            bitrateController.reportFrameDelivered(rtt: sendRTT)
-            errorRecovery.reportSuccess()
         }
     }
 
@@ -627,6 +658,29 @@ public final class VRSession: @unchecked Sendable {
                 priority: .high
             )
             try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    // MARK: - Async Encode (dispatched from GPU completion callback)
+
+    /// Called from `onGPUComplete` to encode the frame on a serial queue,
+    /// keeping Metal's completion handler unblocked.
+    private func dispatchEncode(frameIndex: UInt64) {
+        pendingEncodesLock.lock()
+        guard let encodeInfo = pendingEncodes.removeValue(forKey: frameIndex) else {
+            pendingEncodesLock.unlock()
+            return
+        }
+        pendingEncodesLock.unlock()
+
+        let pixelBuffer = renderer.frameCapture.pixelBuffer(at: encodeInfo.textureIndex)
+        let pts = CMTime(value: Int64(frameIndex), timescale: CMTimeScale(configuration.refreshRate))
+        encodeQueue.async { [weak self] in
+            self?.videoEncoder.encode(
+                pixelBuffer: pixelBuffer,
+                presentationTime: pts,
+                poseTimestamp: encodeInfo.poseTimestamp
+            )
         }
     }
 
