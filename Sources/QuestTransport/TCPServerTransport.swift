@@ -41,7 +41,7 @@ public final class TCPServerTransport: @unchecked Sendable, TransportProtocol {
                 let params = NWParameters.tcp
                 params.allowLocalEndpointReuse = true
                 params.requiredLocalEndpoint = NWEndpoint.hostPort(
-                    host: .ipv4(.loopback),
+                    host: .ipv4(.any),
                     port: NWEndpoint.Port(rawValue: port)!
                 )
 

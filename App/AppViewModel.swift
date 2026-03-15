@@ -28,11 +28,12 @@ final class AppViewModel: ObservableObject {
     @Published var audioActive: Bool = false
 
     // Settings
-    @Published var selectedRefreshRate: Int = 90
+    @Published var selectedRefreshRate: Int = 72
     @Published var selectedResolution: Resolution = .quest2
-    @Published var selectedCodec: String = "H.264"
+    @Published var selectedCodec: String = "HEVC"
     @Published var preferUSB: Bool = true
     @Published var audioEnabled: Bool = true
+    @Published var selectedBitrateKbps: Int = 60_000
 
     private var session: VRSession?
     private var statsTimer: Timer?
@@ -66,7 +67,7 @@ final class AppViewModel: ObservableObject {
                     eyeWidth: selectedResolution.eyeWidth,
                     eyeHeight: selectedResolution.eyeHeight,
                     refreshRate: selectedRefreshRate,
-                    bitrateKbps: 150_000,
+                    bitrateKbps: selectedBitrateKbps,
                     codec: selectedCodec == "HEVC" ? .hevc : .h264,
                     preferUSB: preferUSB
                 )
@@ -97,7 +98,7 @@ final class AppViewModel: ObservableObject {
                     eyeWidth: selectedResolution.eyeWidth,
                     eyeHeight: selectedResolution.eyeHeight,
                     refreshRate: selectedRefreshRate,
-                    bitrateKbps: 150_000,
+                    bitrateKbps: selectedBitrateKbps,
                     codec: selectedCodec == "HEVC" ? .hevc : .h264,
                     preferUSB: preferUSB
                 )
@@ -128,7 +129,7 @@ final class AppViewModel: ObservableObject {
                     eyeWidth: selectedResolution.eyeWidth,
                     eyeHeight: selectedResolution.eyeHeight,
                     refreshRate: selectedRefreshRate,
-                    bitrateKbps: 150_000,
+                    bitrateKbps: selectedBitrateKbps,
                     codec: selectedCodec == "HEVC" ? .hevc : .h264,
                     preferUSB: preferUSB
                 )
